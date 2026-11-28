@@ -80,6 +80,7 @@ async def _run_migrations() -> None:
         ("payments", "provider_amount_kopecks", "INTEGER"),
         ("payments", "provider_currency", "VARCHAR(8)"),
         ("payments", "provider_verified_at", "DATETIME"),
+        ("payments", "fulfillment_completed_at", "DATETIME"),
         ("payments", "reconciliation_attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("payments", "next_attempt_at", "DATETIME"),
         ("balance_topups", "amount_kopecks", "INTEGER"),

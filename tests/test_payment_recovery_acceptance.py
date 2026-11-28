@@ -243,7 +243,8 @@ def _patch_system_sessions(monkeypatch, db_session_factory):
 # ── ACCEPTANCE SCENARIO 1: Unpaid Checkout (#308) + Paid Checkout (#309) ──────
 
 
-async def test_competing_unpaid_checkout_does_not_block_paid_payment(monkeypatch, db_session_factory):
+@pytest.mark.parametrize("prior_completed", [False, True])
+async def test_competing_unpaid_checkout_does_not_block_paid_payment(monkeypatch, db_session_factory, prior_completed):
     """E2E Test 1: Exact #308/#309 Scenario.
 
     Payment A: local PENDING, YooKassa pending/unpaid (abandoned checkout).
@@ -332,7 +333,9 @@ async def test_competing_unpaid_checkout_does_not_block_paid_payment(monkeypatch
             discount_applied=0.0,
             currency="RUB",
             method=PaymentMethod.YOOKASSA,
-            status=PaymentStatus.PENDING,
+            status=PaymentStatus.COMPLETED if prior_completed else PaymentStatus.PENDING,
+            subscription_id=182 if prior_completed else None,
+            fulfillment_completed_at=now - timedelta(minutes=10) if prior_completed else None,
             provider_payment_id="327e9f9c-000f-5001-a000-unpaid308",
             created_at=now - timedelta(minutes=15),
         )
@@ -386,10 +389,11 @@ async def test_competing_unpaid_checkout_does_not_block_paid_payment(monkeypatch
         assert p_b.status == PaymentStatus.COMPLETED
         assert p_b.subscription_id == 182
         assert p_b.provisioning_failure_code is None
+        assert p_b.fulfillment_completed_at is not None
 
         # Verify Payment A was NOT modified or corrupted
         p_a = await session.get(Payment, 308)
-        assert p_a.status == PaymentStatus.PENDING
+        assert p_a.status == (PaymentStatus.COMPLETED if prior_completed else PaymentStatus.PENDING)
 
         # Ledger: Discount debit
         discount_tx = await session.scalar(
