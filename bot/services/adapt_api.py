@@ -9,18 +9,31 @@ Rate limit: 100 req/60s per api_key.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import re
 from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
 
-_TIMEOUT = aiohttp.ClientTimeout(total=20)
+logger = logging.getLogger(__name__)
+
+_TIMEOUT = aiohttp.ClientTimeout(total=20, sock_connect=5)
 _DEFAULT_BASE_URL = "https://network-api.adaptgroup.app"
 ADAPT_MIN_CUSTOM_RENEW_DAYS = 3
 _PROXY_ENV_NAMES = ("ADAPT_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
 _DISABLED_PROXY_VALUES = {"none", "off", "direct", "false", "0"}
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_PROXY_CREDS_RE = re.compile(
+    r"(https?|socks[45]h?)://[^:@/\s'\"<>]+:[^@/\s'\"<>]+@",
+    re.IGNORECASE,
+)
+
+
+def sanitize_proxy_url_text(text: Any) -> str:
+    """Redact embedded proxy credentials (user:pass@) from error/log text."""
+    return _PROXY_CREDS_RE.sub(r"\1://<redacted>@", str(text))
 
 
 def get_adapt_proxy(target_url: str | None = None) -> str | None:
@@ -39,6 +52,30 @@ def get_adapt_proxy(target_url: str | None = None) -> str | None:
     return None
 
 
+def _is_guaranteed_presend_proxy_error(
+    exc: BaseException,
+    *,
+    proxy_url: str | None,
+    url: str,
+) -> bool:
+    """Return True only when aiohttp failed strictly before sending the HTTPS request.
+
+    For an HTTPS target behind an HTTP proxy, aiohttp sends ``CONNECT host:443``
+    before starting the TLS handshake:
+    - ``ClientProxyConnectionError`` means TCP connect to the proxy itself failed.
+    - ``ClientHttpProxyError`` means the proxy returned non-200 to ``CONNECT``
+      (e.g. 503 when the relay dial timed out), so TLS and the HTTP POST never started.
+    Timeouts and mid-stream disconnects remain strictly False (fail-closed).
+    """
+    if not proxy_url:
+        return False
+    if isinstance(exc, aiohttp.ClientProxyConnectionError):
+        return True
+    if isinstance(exc, aiohttp.ClientHttpProxyError) and url.lower().startswith("https://"):
+        return True
+    return False
+
+
 def can_upgrade_after_minimum_custom_renew(
     current_plan: dict[str, Any] | None,
     target_plan: dict[str, Any] | None,
@@ -52,9 +89,16 @@ def can_upgrade_after_minimum_custom_renew(
 class AdaptAPIError(RuntimeError):
     """Raised when Adapt API returns an error response."""
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        pre_send: bool = False,
+    ) -> None:
+        super().__init__(sanitize_proxy_url_text(message))
         self.status = status
+        self.pre_send = bool(pre_send)
 
 
 class AdaptAPI:
@@ -222,29 +266,35 @@ class AdaptAPI:
 
     # ── Internal ───────────────────────────────────────────────────────────
 
-    async def _post(
+    async def _post_once_with_proxy_connect_recovery(
         self,
-        path: str,
-        payload: dict[str, Any],
         *,
-        retry_safe: bool = False,
+        path: str,
+        url: str,
+        body: dict[str, Any],
+        headers: dict[str, str],
+        proxy_url: str | None,
     ) -> dict[str, Any]:
-        if not self.enabled:
-            raise AdaptAPIError("Adapt API is not configured (missing api_id or api_key)")
+        """Send one POST attempt, retrying only strictly pre-send proxy CONNECT failures.
 
-        body = {"api_key_id": self.api_id, **payload}
-        headers = {
-            "X-Api-Key": self.api_key,
-            "Content-Type": "application/json",
-        }
-        url = f"{self.base_url}{path}"
-        proxy_url = get_adapt_proxy(url)
-        post_kwargs: dict[str, Any] = {"json": body, "headers": headers}
-        if proxy_url:
-            post_kwargs["proxy"] = proxy_url
+        When a proxy is configured, allows 2 proxy attempts plus 1 direct fallback
+        only if every earlier attempt failed before the HTTPS CONNECT tunnel opened
+        (zero bytes sent to Adapt). Any error once a tunnel may have been opened
+        propagates immediately without retry.
+        """
+        routes: list[tuple[str | None, float]] = (
+            [(proxy_url, 0.0), (proxy_url, 0.5), (None, 0.2)]
+            if proxy_url
+            else [(None, 0.0)]
+        )
+        last_presend_exc: AdaptAPIError | None = None
 
-        attempts = 3 if retry_safe else 1
-        for attempt in range(1, attempts + 1):
+        for idx, (route_proxy, delay) in enumerate(routes, 1):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            post_kwargs: dict[str, Any] = {"json": body, "headers": headers}
+            if route_proxy:
+                post_kwargs["proxy"] = route_proxy
             try:
                 async with aiohttp.ClientSession(timeout=_TIMEOUT) as http:
                     async with http.post(url, **post_kwargs) as resp:
@@ -267,12 +317,71 @@ class AdaptAPI:
                             raise AdaptAPIError(detail, status=resp.status)
 
                         return data
+            except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError) as exc:
+                if not _is_guaranteed_presend_proxy_error(exc, proxy_url=route_proxy, url=url):
+                    raise
+                if isinstance(exc, aiohttp.ClientHttpProxyError):
+                    msg = f"Adapt proxy CONNECT failed (HTTP {exc.status}): {sanitize_proxy_url_text(exc.message)}"
+                else:
+                    msg = f"Adapt proxy connection failed: {sanitize_proxy_url_text(exc)}"
+                logger.warning(
+                    "Adapt API pre-send proxy error path=%s attempt=%d/%d: %s",
+                    path,
+                    idx,
+                    len(routes),
+                    msg,
+                )
+                last_presend_exc = AdaptAPIError(msg, pre_send=True)
+                continue
+            except aiohttp.ClientConnectorError as exc:
+                if proxy_url is not None and route_proxy is None:
+                    raise AdaptAPIError(
+                        f"Adapt direct fallback connect failed: {sanitize_proxy_url_text(exc)}",
+                        pre_send=True,
+                    ) from exc
+                raise
+
+        assert last_presend_exc is not None
+        raise last_presend_exc
+
+    async def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        retry_safe: bool = False,
+    ) -> dict[str, Any]:
+        if not self.enabled:
+            raise AdaptAPIError("Adapt API is not configured (missing api_id or api_key)")
+
+        body = {"api_key_id": self.api_id, **payload}
+        headers = {
+            "X-Api-Key": self.api_key,
+            "Content-Type": "application/json",
+        }
+        url = f"{self.base_url}{path}"
+        proxy_url = get_adapt_proxy(url)
+
+        attempts = 3 if retry_safe else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return await self._post_once_with_proxy_connect_recovery(
+                    path=path,
+                    url=url,
+                    body=body,
+                    headers=headers,
+                    proxy_url=proxy_url,
+                )
             except AdaptAPIError as exc:
-                if attempt >= attempts or exc.status not in {429, 500, 502, 503, 504}:
+                if attempt >= attempts or (
+                    not exc.pre_send and exc.status not in {429, 500, 502, 503, 504}
+                ):
                     raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt >= attempts:
-                    raise AdaptAPIError(f"Adapt transport error: {exc}") from exc
+                    raise AdaptAPIError(
+                        f"Adapt transport error: {sanitize_proxy_url_text(exc)}"
+                    ) from exc
             await asyncio.sleep(float(attempt))
 
         raise AdaptAPIError("Adapt request failed")

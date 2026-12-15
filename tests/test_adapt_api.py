@@ -339,8 +339,173 @@ async def test_adapt_api_passes_proxy_and_never_retries_paid_post(monkeypatch):
     api = _make_api()
 
     with patch("aiohttp.ClientSession", return_value=session):
-        with pytest.raises(AdaptAPIError, match="transport error"):
+        with pytest.raises(AdaptAPIError, match="transport error") as exc_info:
             await api.renew_subscription("sub-1")
 
+    assert exc_info.value.pre_send is False
     assert session.post.call_count == 1
     assert session.post.call_args.kwargs["proxy"] == "http://u:p@127.0.0.1:3128"
+
+
+def _make_proxy_503(proxy_url: str = "http://proxyuser:topsecret@127.0.0.1:3128"):
+    import aiohttp
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+
+    req_info = aiohttp.RequestInfo(
+        url=URL(proxy_url),
+        method="POST",
+        headers=CIMultiDictProxy(CIMultiDict()),
+        real_url=URL(proxy_url),
+    )
+    return aiohttp.ClientHttpProxyError(req_info, (), status=503, message="Service Unavailable")
+
+
+def _make_raising_cm(exc: BaseException):
+    cm = AsyncMock()
+    cm.__aenter__ = AsyncMock(side_effect=exc)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    return cm
+
+
+def _make_seq_session(outcomes):
+    items = list(outcomes)
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    session.post = MagicMock(side_effect=lambda *a, **kw: items.pop(0))
+    return session
+
+
+def test_sanitize_proxy_url_text_redacts_credentials():
+    from bot.services.adapt_api import sanitize_proxy_url_text
+
+    raw = "503, message='Service Unavailable', url='http://proxyuser:s3cr3t!@127.0.0.1:3128'"
+    cleaned = sanitize_proxy_url_text(raw)
+    assert "proxyuser" not in cleaned
+    assert "s3cr3t!" not in cleaned
+    assert "http://<redacted>@127.0.0.1:3128" in cleaned
+
+
+@pytest.mark.asyncio
+async def test_adapt_api_retries_proxy_connect_503_on_https_without_leaking_creds(monkeypatch, caplog):
+    import logging
+
+    _clear_proxy_env(monkeypatch)
+    proxy_url = "http://proxyuser:topsecret@127.0.0.1:3128"
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    session = _make_seq_session([
+        _make_raising_cm(_make_proxy_503(proxy_url)),
+        _mock_response(200, {"subscription_uuid": "sub-new"}),
+    ])
+    api = _make_api(base_url="https://test.adapt.example")
+
+    with caplog.at_level(logging.WARNING):
+        with patch("bot.services.adapt_api.asyncio.sleep", new=AsyncMock()):
+            with patch("aiohttp.ClientSession", return_value=session):
+                res = await api.create_subscription("plan-1", external_user_id="web_1")
+
+    assert res["subscription_uuid"] == "sub-new"
+    assert session.post.call_count == 2
+    assert all(c.kwargs["proxy"] == proxy_url for c in session.post.call_args_list)
+    assert "topsecret" not in caplog.text
+    assert "proxyuser" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_adapt_api_falls_back_direct_after_two_proxy_connect_503(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    proxy_url = "http://proxyuser:topsecret@127.0.0.1:3128"
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    session = _make_seq_session([
+        _make_raising_cm(_make_proxy_503(proxy_url)),
+        _make_raising_cm(_make_proxy_503(proxy_url)),
+        _mock_response(200, {"subscription_uuid": "sub-direct"}),
+    ])
+    api = _make_api(base_url="https://test.adapt.example")
+
+    with patch("bot.services.adapt_api.asyncio.sleep", new=AsyncMock()):
+        with patch("aiohttp.ClientSession", return_value=session):
+            res = await api.create_subscription("plan-1", external_user_id="web_2")
+
+    assert res["subscription_uuid"] == "sub-direct"
+    assert session.post.call_count == 3
+    assert session.post.call_args_list[0].kwargs["proxy"] == proxy_url
+    assert session.post.call_args_list[1].kwargs["proxy"] == proxy_url
+    assert "proxy" not in session.post.call_args_list[2].kwargs
+
+
+@pytest.mark.asyncio
+async def test_adapt_api_presend_true_only_when_all_routes_fail_before_send(monkeypatch):
+    import aiohttp
+    from aiohttp.client_reqrep import ConnectionKey
+
+    _clear_proxy_env(monkeypatch)
+    proxy_url = "http://proxyuser:topsecret@127.0.0.1:3128"
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    conn_key = ConnectionKey("test.adapt.example", 443, True, False, None, None, None)
+    conn_err = aiohttp.ClientConnectorError(conn_key, OSError(111, "Connection refused"))
+    session = _make_seq_session([
+        _make_raising_cm(_make_proxy_503(proxy_url)),
+        _make_raising_cm(_make_proxy_503(proxy_url)),
+        _make_raising_cm(conn_err),
+    ])
+    api = _make_api(base_url="https://test.adapt.example")
+
+    with patch("bot.services.adapt_api.asyncio.sleep", new=AsyncMock()):
+        with patch("aiohttp.ClientSession", return_value=session):
+            with pytest.raises(AdaptAPIError) as exc_info:
+                await api.create_subscription("plan-1", external_user_id="web_3")
+
+    assert exc_info.value.pre_send is True
+    assert "topsecret" not in str(exc_info.value)
+    assert session.post.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_adapt_api_presend_false_when_direct_fallback_times_out(monkeypatch):
+    import asyncio
+
+    _clear_proxy_env(monkeypatch)
+    proxy_url = "http://proxyuser:topsecret@127.0.0.1:3128"
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    session = _make_seq_session([
+        _make_raising_cm(_make_proxy_503(proxy_url)),
+        _make_raising_cm(_make_proxy_503(proxy_url)),
+        _make_raising_cm(asyncio.TimeoutError()),
+    ])
+    api = _make_api(base_url="https://test.adapt.example")
+
+    with patch("bot.services.adapt_api.asyncio.sleep", new=AsyncMock()):
+        with patch("aiohttp.ClientSession", return_value=session):
+            with pytest.raises(AdaptAPIError) as exc_info:
+                await api.create_subscription("plan-1", external_user_id="web_4")
+
+    assert exc_info.value.pre_send is False
+    assert session.post.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_adapt_api_never_retries_http_proxy_error_on_plain_http_or_upstream_502(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    proxy_url = "http://proxyuser:topsecret@127.0.0.1:3128"
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+
+    # Plain HTTP target: proxy 503 is NOT a pre-TLS CONNECT error -> must not retry paid POST
+    session_http = _make_seq_session([_make_raising_cm(_make_proxy_503(proxy_url))])
+    api_http = _make_api(base_url="http://test.adapt.example")
+    with patch("aiohttp.ClientSession", return_value=session_http):
+        with pytest.raises(AdaptAPIError) as exc_http:
+            await api_http.create_subscription("plan-1")
+    assert session_http.post.call_count == 1
+    assert exc_http.value.pre_send is False
+    assert "topsecret" not in str(exc_http.value)
+
+    # Upstream HTTP 502 after tunnel opened -> must not retry paid POST
+    session_502 = _make_seq_session([_mock_response(502, {"detail": "Bad gateway"})])
+    api_https = _make_api(base_url="https://test.adapt.example")
+    with patch("aiohttp.ClientSession", return_value=session_502):
+        with pytest.raises(AdaptAPIError) as exc_502:
+            await api_https.create_subscription("plan-1")
+    assert session_502.post.call_count == 1
+    assert exc_502.value.pre_send is False

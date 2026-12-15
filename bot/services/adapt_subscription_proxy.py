@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 _TIMEOUT = aiohttp.ClientTimeout(total=15, sock_connect=4, sock_read=10)
 _PROXY_ATTEMPT_TIMEOUTS = (
     aiohttp.ClientTimeout(total=8, sock_connect=3, sock_read=5),
-    aiohttp.ClientTimeout(total=12, sock_connect=3, sock_read=8),
+    aiohttp.ClientTimeout(total=12, sock_connect=4, sock_read=8),
 )
 _DIRECT_FALLBACK_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3, sock_read=6)
 _ADAPT_UPSTREAM_BASE = "https://network-api.adaptgroup.app/sub"
@@ -146,7 +146,9 @@ async def _fetch_adapt_upstream(
             return await _attempt_once(route_proxy, timeout)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             last_exc = exc
-            if route_proxy is not None and not isinstance(exc, aiohttp.ClientConnectorError):
+            if route_proxy is not None and not isinstance(
+                exc, (aiohttp.ClientConnectorError, aiohttp.ClientHttpProxyError)
+            ):
                 all_proxy_connector_errors = False
             route_label = "proxy" if route_proxy else "direct"
             if attempt_idx < len(attempts):

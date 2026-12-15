@@ -1824,7 +1824,12 @@ async def _adapt_create_new_subscription(
         external_user_id = provisioning_payment.provisioning_operation_id
         if (
             provisioning_payment.provisioning_failure_code
-            and provisioning_payment.provisioning_failure_code not in {"adapt_api_402", "adapt_api_429", "mutation_in_flight"}
+            and provisioning_payment.provisioning_failure_code not in {
+                "adapt_api_402",
+                "adapt_api_429",
+                "adapt_proxy_error",
+                "mutation_in_flight",
+            }
         ):
             raise build_internal_access_error(
                 provider="adapt",
@@ -1843,9 +1848,12 @@ async def _adapt_create_new_subscription(
             external_user_id=external_user_id,
         )
     except AdaptAPIError as exc:
-        failure_code = f"adapt_api_{exc.status or 'error'}"
+        is_pre_send = bool(getattr(exc, "pre_send", False))
+        failure_code = "adapt_proxy_error" if is_pre_send else f"adapt_api_{exc.status or 'error'}"
         if provisioning_payment is not None:
-            provisioning_payment.provisioning_failure_code = failure_code if exc.status in (402, 429) else "uncertain_supplier_mutation"
+            provisioning_payment.provisioning_failure_code = (
+                failure_code if (is_pre_send or exc.status in (402, 429)) else "uncertain_supplier_mutation"
+            )
             await session.commit()
         if exc.status == 402:
             issue = build_adapt_access_error(
