@@ -2323,7 +2323,7 @@ async def handle_adapt_subscription_proxy(request: web.Request) -> web.Response:
             query_params=request.query,
         )
     except Exception as exc:
-        logger.warning("Adapt proxy request failed for uuid=%s: %s", adapt_uuid, exc)
+        logger.warning("Adapt proxy request failed for uuid=%s: %s: %s", adapt_uuid, type(exc).__name__, exc)
         return web.Response(status=502, text="Subscription service temporarily unavailable")
 
     return web.Response(status=status, body=body, headers=headers)

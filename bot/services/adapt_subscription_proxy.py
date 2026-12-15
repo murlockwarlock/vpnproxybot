@@ -12,16 +12,26 @@ ensuring we only proxy UUIDs we own.
 
 from __future__ import annotations
 
+import asyncio
 from html import escape
+import logging
 from typing import Any, Mapping
 from urllib.parse import quote
 
 import aiohttp
 
 from bot.config import settings
+from bot.services.adapt_api import get_adapt_proxy
 from bot.services.subscription_payload_localizer import localize_subscription_payload
 
-_TIMEOUT = aiohttp.ClientTimeout(total=15)
+logger = logging.getLogger(__name__)
+
+_TIMEOUT = aiohttp.ClientTimeout(total=15, sock_connect=4, sock_read=10)
+_PROXY_ATTEMPT_TIMEOUTS = (
+    aiohttp.ClientTimeout(total=8, sock_connect=3, sock_read=5),
+    aiohttp.ClientTimeout(total=12, sock_connect=3, sock_read=8),
+)
+_DIRECT_FALLBACK_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3, sock_read=6)
 _ADAPT_UPSTREAM_BASE = "https://network-api.adaptgroup.app/sub"
 
 _PASSTHROUGH_HEADERS = {
@@ -95,6 +105,71 @@ def get_adapt_display_key(subscription: Any) -> str | None:
     return None
 
 
+async def _fetch_adapt_upstream(
+    adapt_uuid: str,
+    upstream_url: str,
+    *,
+    headers: Mapping[str, str],
+    params: Mapping[str, str] | None,
+) -> tuple[int, bytes, dict[str, str]]:
+    """Perform the idempotent upstream GET, using the configured outbound proxy.
+
+    Retries once through the proxy on transient transport/timeout errors so a
+    single slow proxy CONNECT does not fail the subscription refresh. If the
+    local proxy itself cannot be connected to on all attempts, tries one direct
+    fallback request.
+    """
+    proxy_url = get_adapt_proxy(upstream_url)
+    attempts: list[tuple[str | None, aiohttp.ClientTimeout]] = (
+        [(proxy_url, timeout) for timeout in _PROXY_ATTEMPT_TIMEOUTS]
+        if proxy_url
+        else [(None, _TIMEOUT)]
+    )
+    last_exc: Exception | None = None
+    all_proxy_connector_errors = bool(proxy_url)
+
+    async def _attempt_once(
+        route_proxy: str | None,
+        timeout: aiohttp.ClientTimeout,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        get_kwargs: dict[str, Any] = {"headers": headers, "params": params}
+        if route_proxy:
+            get_kwargs["proxy"] = route_proxy
+        async with aiohttp.ClientSession(timeout=timeout) as http:
+            async with http.get(upstream_url, **get_kwargs) as resp:
+                body = await resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, body, resp_headers
+
+    for attempt_idx, (route_proxy, timeout) in enumerate(attempts, 1):
+        try:
+            return await _attempt_once(route_proxy, timeout)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            last_exc = exc
+            if route_proxy is not None and not isinstance(exc, aiohttp.ClientConnectorError):
+                all_proxy_connector_errors = False
+            route_label = "proxy" if route_proxy else "direct"
+            if attempt_idx < len(attempts):
+                logger.warning(
+                    "Adapt upstream GET retry uuid=%s route=%s attempt=%d/%d err=%s",
+                    adapt_uuid,
+                    route_label,
+                    attempt_idx,
+                    len(attempts),
+                    type(exc).__name__,
+                )
+
+    if proxy_url and all_proxy_connector_errors:
+        logger.warning(
+            "Adapt proxy unreachable uuid=%s; attempting direct fallback",
+            adapt_uuid,
+        )
+        return await _attempt_once(None, _DIRECT_FALLBACK_TIMEOUT)
+
+    assert last_exc is not None
+    raise last_exc
+
+
 async def fetch_adapt_mirror_payload(
     adapt_uuid: str,
     *,
@@ -112,58 +187,59 @@ async def fetch_adapt_mirror_payload(
             if k.lower() not in _BLOCKED_FORWARD_HEADERS:
                 forward_headers[k] = v
 
-    async with aiohttp.ClientSession(timeout=_TIMEOUT) as http:
-        async with http.get(upstream_url, headers=forward_headers, params=query_params) as resp:
-            body = await resp.read()
-            original_body = body
-            if resp.status == 200:
-                content_type = resp.headers.get("content-type", "").lower()
-                if "text/html" in content_type:
-                    body = body.replace(b'<div class="footer">', b'<div class="footer" style="display:none !important;">')
-                    if settings.subscription_profile_title:
-                        body = body.replace(b"DARIMIR API", settings.subscription_profile_title.encode("utf-8"))
-
-                    devices: list[dict[str, Any]] = []
-                    try:
-                        import asyncio
-                        from bot.services.adapt_api import AdaptAPI
-                        api = AdaptAPI()
-                        if api.enabled:
-                            devices = await asyncio.wait_for(api.get_devices(adapt_uuid), timeout=3.0)
-                    except Exception as exc:
-                        import logging
-                        logging.getLogger(__name__).warning("Failed to preload devices for adapt HTML uuid=%s: %s", adapt_uuid, exc)
-
-                    body = inject_adapt_devices_manager(body, adapt_uuid, devices)
-                body = localize_subscription_payload(body)
-
-            out_headers: dict[str, str] = {}
-            for h in _PASSTHROUGH_HEADERS:
-                val = resp.headers.get(h) or resp.headers.get(h.title())
-                if val:
-                    out_headers[h] = val
-            if body != original_body:
-                out_headers.pop("etag", None)
-                out_headers.pop("last-modified", None)
-                out_headers["cache-control"] = "no-cache"
-                content_type = out_headers.get("content-type", "")
-                if content_type.lower().startswith("text/html") and "charset=" not in content_type.lower():
-                    out_headers["content-type"] = "text/html; charset=utf-8"
-            # Override branding headers with our domain settings
+    status, body, resp_headers = await _fetch_adapt_upstream(
+        adapt_uuid,
+        upstream_url,
+        headers=forward_headers,
+        params=query_params,
+    )
+    original_body = body
+    if status == 200:
+        content_type = resp_headers.get("content-type", "").lower()
+        if "text/html" in content_type:
+            body = body.replace(b'<div class="footer">', b'<div class="footer" style="display:none !important;">')
             if settings.subscription_profile_title:
-                out_headers["profile-title"] = _header_text(settings.subscription_profile_title)
-            if settings.subscription_support_url:
-                out_headers["support-url"] = settings.subscription_support_url
-            if settings.subscription_profile_web_page_url:
-                out_headers["profile-web-page-url"] = settings.subscription_profile_web_page_url
-            if settings.subscription_announce:
-                import base64
-                out_headers["announce"] = (
-                    "base64:" + base64.b64encode(settings.subscription_announce.encode()).decode()
-                )
-            if settings.subscription_announce_url:
-                out_headers["announce-url"] = settings.subscription_announce_url
-            return resp.status, body, out_headers
+                body = body.replace(b"DARIMIR API", settings.subscription_profile_title.encode("utf-8"))
+
+            devices: list[dict[str, Any]] = []
+            try:
+                from bot.services.adapt_api import AdaptAPI
+                api = AdaptAPI()
+                if api.enabled:
+                    devices = await asyncio.wait_for(api.get_devices(adapt_uuid), timeout=3.0)
+            except Exception as exc:
+                logger.warning("Failed to preload devices for adapt HTML uuid=%s: %s", adapt_uuid, exc)
+
+            body = inject_adapt_devices_manager(body, adapt_uuid, devices)
+        body = localize_subscription_payload(body)
+
+    out_headers: dict[str, str] = {}
+    for h in _PASSTHROUGH_HEADERS:
+        val = resp_headers.get(h)
+        if val:
+            out_headers[h] = val
+    if body != original_body:
+        out_headers.pop("etag", None)
+        out_headers.pop("last-modified", None)
+        out_headers["cache-control"] = "no-cache"
+        content_type = out_headers.get("content-type", "")
+        if content_type.lower().startswith("text/html") and "charset=" not in content_type.lower():
+            out_headers["content-type"] = "text/html; charset=utf-8"
+    # Override branding headers with our domain settings
+    if settings.subscription_profile_title:
+        out_headers["profile-title"] = _header_text(settings.subscription_profile_title)
+    if settings.subscription_support_url:
+        out_headers["support-url"] = settings.subscription_support_url
+    if settings.subscription_profile_web_page_url:
+        out_headers["profile-web-page-url"] = settings.subscription_profile_web_page_url
+    if settings.subscription_announce:
+        import base64
+        out_headers["announce"] = (
+            "base64:" + base64.b64encode(settings.subscription_announce.encode()).decode()
+        )
+    if settings.subscription_announce_url:
+        out_headers["announce-url"] = settings.subscription_announce_url
+    return status, body, out_headers
 
 
 def _format_device_dt_msk(val: Any) -> str:

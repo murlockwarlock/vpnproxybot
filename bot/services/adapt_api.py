@@ -8,15 +8,35 @@ Rate limit: 100 req/60s per api_key.
 
 from __future__ import annotations
 
-import os
 import asyncio
+import os
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 
 _TIMEOUT = aiohttp.ClientTimeout(total=20)
 _DEFAULT_BASE_URL = "https://network-api.adaptgroup.app"
 ADAPT_MIN_CUSTOM_RENEW_DAYS = 3
+_PROXY_ENV_NAMES = ("ADAPT_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+_DISABLED_PROXY_VALUES = {"none", "off", "direct", "false", "0"}
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def get_adapt_proxy(target_url: str | None = None) -> str | None:
+    """Return outbound HTTP proxy URL for Adapt requests when configured."""
+    if target_url:
+        host = (urlparse(target_url).hostname or "").lower()
+        if host in _LOOPBACK_HOSTS:
+            return None
+    for env_name in _PROXY_ENV_NAMES:
+        raw = os.getenv(env_name, "").strip().strip('"').strip("'")
+        if not raw:
+            continue
+        if raw.lower() in _DISABLED_PROXY_VALUES:
+            return None
+        return raw
+    return None
 
 
 def can_upgrade_after_minimum_custom_renew(
@@ -218,12 +238,16 @@ class AdaptAPI:
             "Content-Type": "application/json",
         }
         url = f"{self.base_url}{path}"
+        proxy_url = get_adapt_proxy(url)
+        post_kwargs: dict[str, Any] = {"json": body, "headers": headers}
+        if proxy_url:
+            post_kwargs["proxy"] = proxy_url
 
         attempts = 3 if retry_safe else 1
         for attempt in range(1, attempts + 1):
             try:
                 async with aiohttp.ClientSession(timeout=_TIMEOUT) as http:
-                    async with http.post(url, json=body, headers=headers) as resp:
+                    async with http.post(url, **post_kwargs) as resp:
                         try:
                             data = await resp.json(content_type=None)
                         except Exception:

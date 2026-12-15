@@ -149,3 +149,184 @@ def test_inject_adapt_devices_manager_empty():
     assert "Нет подключенных устройств" in out_html
     assert "dev-count-pill\">0</span>" in out_html
     assert out_html.index("quick-actions-card") < out_html.index('card-label">Устройства')
+
+
+# ── fetch_adapt_mirror_payload proxy routing & retries ────────────────────────
+
+def _clear_proxy_env(monkeypatch):
+    for key in ("ADAPT_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        monkeypatch.delenv(key, raising=False)
+
+
+class _StubResp:
+    def __init__(self, status=200, body=b"ok", headers=None):
+        self.status = status
+        self._body = body
+        self.headers = headers or {"Content-Type": "text/plain; charset=utf-8"}
+
+    async def read(self):
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _StubSessionFactory:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    def __call__(self, *args, **kwargs):
+        factory = self
+        timeout = kwargs.get("timeout")
+
+        class _Sess:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            def get(self, url, **get_kwargs):
+                factory.calls.append((url, dict(get_kwargs), timeout))
+                outcome = factory.outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    class _RaiseCM:
+                        async def __aenter__(self):
+                            raise outcome
+
+                        async def __aexit__(self, exc_type, exc, tb):
+                            return False
+                    return _RaiseCM()
+                return outcome
+
+        return _Sess()
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_uses_https_proxy(monkeypatch):
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:secret@127.0.0.1:3128")
+    factory = _StubSessionFactory([_StubResp(200, b"payload")])
+
+    with patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory):
+        status, body, _ = await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+            "00000000-0000-0000-0000-000000000001"
+        )
+
+    assert status == 200
+    assert body == b"payload"
+    assert len(factory.calls) == 1
+    assert factory.calls[0][1]["proxy"] == "http://user:secret@127.0.0.1:3128"
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_omits_proxy_when_disabled(monkeypatch):
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+    monkeypatch.setenv("ADAPT_PROXY", "direct")
+    factory = _StubSessionFactory([_StubResp(200, b"payload")])
+
+    with patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory):
+        status, body, _ = await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+            "00000000-0000-0000-0000-000000000002"
+        )
+
+    assert status == 200
+    assert body == b"payload"
+    assert "proxy" not in factory.calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_retries_proxy_once_on_timeout_without_leaking_creds(
+    monkeypatch, caplog
+):
+    import asyncio
+    import logging
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxyuser:supersecretpass@127.0.0.1:3128")
+    factory = _StubSessionFactory([asyncio.TimeoutError(), _StubResp(200, b"recovered")])
+
+    with caplog.at_level(logging.WARNING):
+        with patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory):
+            status, body, _ = await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+                "00000000-0000-0000-0000-000000000003"
+            )
+
+    assert status == 200
+    assert body == b"recovered"
+    assert len(factory.calls) == 2
+    assert all(c[1]["proxy"] == "http://proxyuser:supersecretpass@127.0.0.1:3128" for c in factory.calls)
+    assert "supersecretpass" not in caplog.text
+    assert "proxyuser" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_does_not_retry_http_502(monkeypatch):
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+    factory = _StubSessionFactory([_StubResp(502, b"bad gateway")])
+
+    with patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory):
+        status, body, _ = await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+            "00000000-0000-0000-0000-000000000004"
+        )
+
+    assert status == 502
+    assert body == b"bad gateway"
+    assert len(factory.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_does_not_fallback_direct_after_proxy_timeouts(monkeypatch):
+    import asyncio
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+    factory = _StubSessionFactory([asyncio.TimeoutError(), asyncio.TimeoutError()])
+
+    with patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory):
+        with pytest.raises(asyncio.TimeoutError):
+            await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+                "00000000-0000-0000-0000-000000000006"
+            )
+
+    assert len(factory.calls) == 2
+    assert all(c[1]["proxy"] == "http://127.0.0.1:3128" for c in factory.calls)
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_falls_back_direct_when_proxy_unreachable(monkeypatch):
+    import aiohttp
+    from aiohttp.client_reqrep import ConnectionKey
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+    conn_key = ConnectionKey("127.0.0.1", 3128, False, False, None, None, None)
+    err = aiohttp.ClientConnectorError(conn_key, OSError(111, "Connection refused"))
+    factory = _StubSessionFactory([err, err, _StubResp(200, b"direct-ok")])
+
+    with patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory):
+        status, body, _ = await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+            "00000000-0000-0000-0000-000000000005"
+        )
+
+    assert status == 200
+    assert body == b"direct-ok"
+    assert len(factory.calls) == 3
+    assert factory.calls[0][1]["proxy"] == "http://127.0.0.1:3128"
+    assert factory.calls[1][1]["proxy"] == "http://127.0.0.1:3128"
+    assert "proxy" not in factory.calls[2][1]
