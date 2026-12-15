@@ -330,3 +330,33 @@ async def test_fetch_adapt_mirror_payload_falls_back_direct_when_proxy_unreachab
     assert factory.calls[0][1]["proxy"] == "http://127.0.0.1:3128"
     assert factory.calls[1][1]["proxy"] == "http://127.0.0.1:3128"
     assert "proxy" not in factory.calls[2][1]
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_falls_back_direct_on_proxy_http_503(monkeypatch):
+    import aiohttp
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    proxy_url = "http://user:pass@127.0.0.1:3128"
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    req_info = aiohttp.RequestInfo(
+        url=URL(proxy_url),
+        method="GET",
+        headers=CIMultiDictProxy(CIMultiDict()),
+        real_url=URL(proxy_url),
+    )
+    err = aiohttp.ClientHttpProxyError(req_info, (), status=503, message="Service Unavailable")
+    factory = _StubSessionFactory([err, err, _StubResp(200, b"direct-503-ok")])
+
+    with patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory):
+        status, body, _ = await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+            "00000000-0000-0000-0000-000000000007"
+        )
+
+    assert status == 200
+    assert body == b"direct-503-ok"
+    assert len(factory.calls) == 3
+    assert "proxy" not in factory.calls[2][1]

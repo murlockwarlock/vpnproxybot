@@ -503,6 +503,7 @@ PRE_MUTATION_PROVISIONING_CODES = {
     "vhq_balance",
     "invalid_renewal_target",
     "adapt_api_402",
+    "adapt_proxy_error",
 }
 
 MANUAL_REVIEW_PROVISIONING_CODES = {

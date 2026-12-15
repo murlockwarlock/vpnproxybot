@@ -809,6 +809,7 @@ async def _mark_order_failed(order: WebOrder, issue: AccessProvisionError) -> No
     suppress_adapt_retry_alert = (
         retryable
         and issue.provider == "adapt"
+        and issue.code != "adapt_create_awaiting_webhook"
         and order.status == "paid"
         and order.next_fulfillment_retry_at is not None
     )
@@ -5914,6 +5915,7 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
     if int(order.fulfillment_attempts or 0) > 1 and order.failure_code not in {
         "adapt_api_402",
         "adapt_api_429",
+        "adapt_proxy_error",
     }:
         issue = build_internal_access_error(
             provider="adapt",
@@ -5936,9 +5938,10 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
             external_user_id=f"web_{order.order_id}",
         )
     except AdaptAPIError as exc:
+        code = "adapt_proxy_error" if getattr(exc, "pre_send", False) else f"adapt_api_{exc.status or 'error'}"
         issue = build_internal_access_error(
             provider="adapt",
-            code=f"adapt_api_{exc.status or 'error'}",
+            code=code,
             admin_message=f"Adapt API error for order {order.order_id}: {exc}",
             raw_message=str(exc),
         )
