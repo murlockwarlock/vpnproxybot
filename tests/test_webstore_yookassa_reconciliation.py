@@ -1836,3 +1836,159 @@ async def test_vhq_buy_preflight_validation_failures_remain_safely_retryable(
         assert routes._serialize_admin_order(order2_check)["can_retry"] is True
 
 
+@pytest.mark.asyncio
+async def test_configure_webstore_sqlite_engine_sets_wal_and_busy_timeout(tmp_path):
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+    from webstore.database import configure_webstore_sqlite_engine
+
+    db_path = tmp_path / "ws_pragma.db"
+    eng = create_async_engine(f"sqlite+aiosqlite:///{db_path}", poolclass=NullPool)
+    configure_webstore_sqlite_engine(eng)
+    try:
+        async with eng.connect() as conn:
+            mode = (await conn.execute(text("PRAGMA journal_mode"))).scalar_one()
+            busy = (await conn.execute(text("PRAGMA busy_timeout"))).scalar_one()
+        assert str(mode).lower() == "wal"
+        assert int(busy) >= 15000
+    finally:
+        await eng.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create_outcome", ["success", "error"])
+async def test_adapt_webhook_does_not_hit_sqlite_lock_during_inflight_create(
+    monkeypatch, tmp_path, create_outcome
+):
+    """Exact web#291 race: subs.created arrives while AdaptAPI.create_subscription is in flight."""
+    import asyncio
+    import json
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+    from bot.services.adapt_api import AdaptAPIError
+    from webstore.config import settings
+    from webstore.models import Base
+
+    db_path = tmp_path / f"ws_race_{create_outcome}.db"
+    # Tiny 0.2s timeout intentionally fails immediately if attempt_fulfill_order holds a write lock.
+    eng = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}",
+        poolclass=NullPool,
+        connect_args={"timeout": 0.2},
+    )
+    session_factory = async_sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    monkeypatch.setattr(routes, "async_session", session_factory)
+    monkeypatch.setattr(settings, "bridge_shared_secret", "bridge-secret")
+
+    order_id = f"race_{create_outcome}"
+    adapt_uuid = "11111111-2222-3333-4444-555555555555"
+    async with session_factory() as session:
+        session.add(
+            WebOrder(
+                id=9701,
+                order_id=order_id,
+                email="race@example.test",
+                contact="race@example.test",
+                tariff_key="basic_30",
+                tariff_label="Базовый • 30 дн",
+                days=30,
+                amount_rub=125,
+                status="paid",
+                purchase_action="new",
+                paid_at=datetime.utcnow(),
+                profile_token=f"prof-race-{create_outcome}",
+            )
+        )
+        await session.commit()
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_create(*_args, **_kwargs):
+        entered.set()
+        await release.wait()
+        if create_outcome == "error":
+            raise AdaptAPIError("Adapt transport error: ")
+        return {
+            "subscription_uuid": adapt_uuid,
+            "end_date": "2027-01-15T17:40:08.381431",
+            "days": 30,
+        }
+
+    mock_api = MagicMock()
+    mock_api.create_subscription = AsyncMock(side_effect=_slow_create)
+    notify_admins = AsyncMock()
+    notify_bot = AsyncMock(return_value={"matched": False, "delivered": False, "tg_id": None})
+
+    async def _run_fulfill():
+        async with session_factory() as session:
+            db_order = await session.get(WebOrder, 9701)
+            await routes.attempt_fulfill_order(session, db_order)
+            await session.commit()
+
+    payload_bytes = json.dumps({
+        "event": "subs.created",
+        "data": {
+            "external_user_id": f"web_{order_id}",
+            "subscription_uuid": adapt_uuid,
+            "end_date": "2027-01-15T17:40:08.381431",
+            "days": 30,
+        },
+    }).encode("utf-8")
+
+    class _FakeReq:
+        def __init__(self, body_bytes):
+            self.headers = {"X-Internal-Secret": "bridge-secret"}
+            self._body = body_bytes
+
+        async def json(self):
+            return json.loads(self._body.decode("utf-8"))
+
+    try:
+        with (
+            patch(
+                "webstore.routes.get_store_tariffs_by_key",
+                return_value={"basic_30": {"adapt_plan_uuid": "plan-basic", "days": 30}},
+            ),
+            patch("webstore.routes.AdaptAPI", return_value=mock_api),
+            patch("webstore.routes.build_adapt_mirror_url", return_value=f"https://darimiru.xyz/vpnbot/adapt-sub/{adapt_uuid}"),
+            patch("webstore.routes._notify_admins_webstore", notify_admins),
+            patch("webstore.routes._notify_bot_order_delivered", notify_bot),
+            patch("webstore.routes._notify_linked_webstore_user", new=AsyncMock(return_value=False)),
+            patch("webstore.routes._sync_referral_credit_for_order", new=AsyncMock()),
+            patch("webstore.routes._sync_bot_db_subscription_on_fulfillment"),
+            patch("webstore.routes._finalize_order_cashback", new=AsyncMock(return_value="web_credited")),
+            patch("webstore.routes._verify_internal_secret", return_value=True),
+        ):
+            task = asyncio.create_task(_run_fulfill())
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+            # Webhook arrives while create_subscription is paused; must NOT hit database is locked.
+            resp1 = await asyncio.wait_for(
+                routes.handle_internal_adapt_event(_FakeReq(payload_bytes)),
+                timeout=2.0,
+            )
+            assert resp1.status == 200
+            assert json.loads(resp1.text) == {"ok": True, "delivered": True}
+
+            release.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+            # Replayed webhook is cleanly ignored.
+            resp2 = await routes.handle_internal_adapt_event(_FakeReq(payload_bytes))
+            assert resp2.status == 200
+            assert json.loads(resp2.text) == {"ok": True, "already_delivered": True}
+
+        async with session_factory() as session:
+            final = await session.get(WebOrder, 9701)
+            assert final.status == "delivered"
+            assert final.failure_code is None
+            assert final.subscription_url == f"https://darimiru.xyz/vpnbot/adapt-sub/{adapt_uuid}"
+    finally:
+        await eng.dispose()
+
+

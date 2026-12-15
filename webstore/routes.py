@@ -28,6 +28,7 @@ from aiohttp import WSCloseCode, web
 from sqlalchemy import delete, func, insert, literal, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from bot.services.payment_logger import plog
@@ -4125,17 +4126,35 @@ async def handle_internal_adapt_event(request: web.Request) -> web.Response:
             logger.error("Refusing Adapt reconciliation for unpaid order order_id=%s", order_id)
             return web.json_response({"error": "Order is not paid"}, status=409)
 
-        order.marzban_username = f"adapt_{adapt_uuid}"
-        order.subscription_url = build_adapt_mirror_url(adapt_uuid)
-        order.status = "delivered"
-        order.failure_code = None
-        order.failure_message = None
-        order.failure_reason = None
-        order.next_fulfillment_retry_at = None
-        order.delivered_at = datetime.utcnow()
-        order.access_expires_at = _adapt_expires_at_from_response(data, order.days)
-        await _disable_web_balance_autodebit_after_tariff_purchase(session, order)
+        branded_url = build_adapt_mirror_url(adapt_uuid)
+        delivered_at = datetime.utcnow()
+        access_expires_at = _adapt_expires_at_from_response(data, order.days)
+        claim = await session.execute(
+            update(WebOrder)
+            .where(
+                WebOrder.id == order.id,
+                WebOrder.status != "delivered",
+                WebOrder.paid_at.is_not(None),
+            )
+            .values(
+                marzban_username=f"adapt_{adapt_uuid}",
+                subscription_url=branded_url,
+                status="delivered",
+                failure_code=None,
+                failure_message=None,
+                failure_reason=None,
+                next_fulfillment_retry_at=None,
+                delivered_at=delivered_at,
+                access_expires_at=access_expires_at,
+            )
+        )
+        await session.commit()
+        if int(claim.rowcount or 0) == 0:
+            return web.json_response({"ok": True, "already_delivered": True})
+        await session.refresh(order)
         await _apply_order_bonus_spend(session, order)
+        await session.commit()
+        await _disable_web_balance_autodebit_after_tariff_purchase(session, order)
         await session.commit()
 
     _sync_bot_db_subscription_on_fulfillment(order)
@@ -4469,6 +4488,10 @@ async def attempt_fulfill_order(session, order: WebOrder) -> None:
         order.last_fulfillment_attempt_at = datetime.utcnow()
         if order.failure_code not in ("buy_fallback_inflight", "buy_inflight", "vhq_renew_inflight"):
             order.next_fulfillment_retry_at = None
+        # Commit attempt metadata before invoking external provider APIs so SQLite
+        # does not hold a RESERVED write lock across slow HTTP calls (which would
+        # block concurrent webhook reconciliation like /api/store/internal/adapt-event).
+        await session.commit()
         try:
             await _fulfill_order(session, order)
         except Exception as exc:
@@ -5931,6 +5954,17 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
         )
         await _mark_order_failed(order, issue)
         return
+    is_real_session = isinstance(session, AsyncSession) and isinstance(getattr(order, "id", None), int)
+
+    async def _delivered_concurrently() -> bool:
+        if not is_real_session:
+            return False
+        await session.refresh(order)
+        return order.status == "delivered"
+
+    if is_real_session and (session.new or session.dirty or session.deleted):
+        await session.commit()
+
     try:
         api = AdaptAPI()
         resp = await api.create_subscription(
@@ -5938,6 +5972,13 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
             external_user_id=f"web_{order.order_id}",
         )
     except AdaptAPIError as exc:
+        if await _delivered_concurrently():
+            logger.info(
+                "Order %s already delivered concurrently via webhook; ignoring AdaptAPIError: %s",
+                order.order_id,
+                exc,
+            )
+            return
         code = "adapt_proxy_error" if getattr(exc, "pre_send", False) else f"adapt_api_{exc.status or 'error'}"
         issue = build_internal_access_error(
             provider="adapt",
@@ -5949,6 +5990,13 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
         await _mark_order_failed(order, issue)
         return
     except Exception as exc:
+        if await _delivered_concurrently():
+            logger.info(
+                "Order %s already delivered concurrently via webhook; ignoring error: %s",
+                order.order_id,
+                exc,
+            )
+            return
         issue = build_internal_access_error(
             provider="adapt",
             code="adapt_runtime",
@@ -5961,6 +6009,12 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
 
     adapt_uuid = resp.get("uuid") or resp.get("subscription_uuid") or resp.get("id")
     if not adapt_uuid:
+        if await _delivered_concurrently():
+            logger.info(
+                "Order %s already delivered concurrently via webhook; ignoring empty Adapt UUID response",
+                order.order_id,
+            )
+            return
         issue = build_internal_access_error(
             provider="adapt",
             code="adapt_missing_uuid",
@@ -5971,13 +6025,40 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
         return
 
     branded_url = build_adapt_mirror_url(adapt_uuid)
-    order.marzban_username = f"adapt_{adapt_uuid}"
-    order.subscription_url = branded_url
-    order.status = "delivered"
-    order.failure_message = None
-    order.failure_reason = None
-    order.delivered_at = datetime.utcnow()
-    order.access_expires_at = _adapt_expires_at_from_response(resp, order.days)
+    delivered_at = datetime.utcnow()
+    access_expires_at = _adapt_expires_at_from_response(resp, order.days)
+    if is_real_session:
+        claim = await session.execute(
+            update(WebOrder)
+            .where(WebOrder.id == order.id, WebOrder.status != "delivered")
+            .values(
+                marzban_username=f"adapt_{adapt_uuid}",
+                subscription_url=branded_url,
+                status="delivered",
+                failure_code=None,
+                failure_message=None,
+                failure_reason=None,
+                next_fulfillment_retry_at=None,
+                delivered_at=delivered_at,
+                access_expires_at=access_expires_at,
+            )
+        )
+        await session.commit()
+        await session.refresh(order)
+        if int(claim.rowcount or 0) == 0:
+            logger.info(
+                "Order %s already reconciled via webhook; skipping duplicate delivery write",
+                order.order_id,
+            )
+            return
+    else:
+        order.marzban_username = f"adapt_{adapt_uuid}"
+        order.subscription_url = branded_url
+        order.status = "delivered"
+        order.failure_message = None
+        order.failure_reason = None
+        order.delivered_at = delivered_at
+        order.access_expires_at = access_expires_at
     _web_plog(
         "WEB_ВЫДАЧА",
         order_id=order.order_id,

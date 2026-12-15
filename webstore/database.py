@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+from sqlite3 import Connection as SQLite3Connection
 
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -19,8 +20,31 @@ logger = logging.getLogger(__name__)
 HISTORICAL_CANCELLATION_AUDIT_CUTOFF = "2026-11-03 11:55:00"
 
 _db_url = f"sqlite+aiosqlite:///{settings.database_path}"
-engine = create_async_engine(_db_url, echo=False, poolclass=NullPool)
+engine = create_async_engine(
+    _db_url,
+    echo=False,
+    poolclass=NullPool,
+    connect_args={"timeout": 15},
+)
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+
+def configure_webstore_sqlite_engine(target_engine) -> None:
+    """Attach WAL + busy_timeout pragmas to a SQLite async engine."""
+    @event.listens_for(target_engine.sync_engine, "connect")
+    def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+        raw_connection = getattr(dbapi_connection, "driver_connection", dbapi_connection)
+        native_connection = getattr(raw_connection, "_conn", raw_connection)
+        if not isinstance(native_connection, SQLite3Connection):
+            return
+        cursor = native_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=15000")
+        cursor.close()
+
+
+configure_webstore_sqlite_engine(engine)
 
 
 def _make_profile_token(email: str) -> str:
