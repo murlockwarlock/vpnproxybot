@@ -298,3 +298,49 @@ async def test_get_balance_success():
     assert result["currency"] == "USD"
     call_body = session.post.call_args[1]["json"]
     assert call_body["api_key_id"] == 12
+
+
+# ── outbound proxy routing ────────────────────────────────────────────────────
+
+def _clear_proxy_env(monkeypatch):
+    for key in ("ADAPT_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_get_adapt_proxy_precedence_and_loopback(monkeypatch):
+    from bot.services.adapt_api import get_adapt_proxy
+
+    _clear_proxy_env(monkeypatch)
+    assert get_adapt_proxy("https://network-api.adaptgroup.app") is None
+
+    monkeypatch.setenv("HTTPS_PROXY", '"http://u:p@127.0.0.1:3128"')
+    assert get_adapt_proxy("https://network-api.adaptgroup.app") == "http://u:p@127.0.0.1:3128"
+    assert get_adapt_proxy("http://127.0.0.1:8080/test") is None
+    assert get_adapt_proxy("http://localhost:8080/test") is None
+
+    monkeypatch.setenv("ADAPT_PROXY", "http://127.0.0.1:3129")
+    assert get_adapt_proxy("https://network-api.adaptgroup.app") == "http://127.0.0.1:3129"
+
+    monkeypatch.setenv("ADAPT_PROXY", "direct")
+    assert get_adapt_proxy("https://network-api.adaptgroup.app") is None
+
+
+@pytest.mark.asyncio
+async def test_adapt_api_passes_proxy_and_never_retries_paid_post(monkeypatch):
+    import asyncio
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://u:p@127.0.0.1:3128")
+
+    failing_cm = AsyncMock()
+    failing_cm.__aenter__ = AsyncMock(side_effect=asyncio.TimeoutError())
+    failing_cm.__aexit__ = AsyncMock(return_value=False)
+    session = _mock_session(failing_cm)
+    api = _make_api()
+
+    with patch("aiohttp.ClientSession", return_value=session):
+        with pytest.raises(AdaptAPIError, match="transport error"):
+            await api.renew_subscription("sub-1")
+
+    assert session.post.call_count == 1
+    assert session.post.call_args.kwargs["proxy"] == "http://u:p@127.0.0.1:3128"

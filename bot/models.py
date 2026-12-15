@@ -238,6 +238,7 @@ class Payment(Base):
     provider_amount_kopecks: Mapped[int | None] = mapped_column(Integer, nullable=True)
     provider_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
     provider_verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    fulfillment_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     
     tariff_id: Mapped[int | None] = mapped_column(ForeignKey("tariffs.id"), nullable=True)

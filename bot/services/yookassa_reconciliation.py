@@ -555,11 +555,13 @@ def _is_admin_log_for_payment(log: AdminActionLog, payment_id: int | None, provi
     return False
 
 
-async def filter_real_competing_payments(candidate_payments: Any) -> list[Payment]:
+async def filter_real_competing_payments(
+    candidate_payments: Any, *, payment_created_at: datetime | None = None
+) -> list[Payment]:
     """Filter candidate competing payments to genuine competitors using authoritative state.
 
     Business semantics:
-    - Local COMPLETED: genuine competitor.
+    - Local COMPLETED: competitor unless fulfillment was recorded before the new payment was created.
     - Local PENDING:
         - Query authoritative provider state from YooKassa.
         - If status in ('pending', 'waiting_for_capture') and paid=False: NOT a competitor.
@@ -571,6 +573,9 @@ async def filter_real_competing_payments(candidate_payments: Any) -> list[Paymen
     real_competitors: list[Payment] = []
     for cp in candidate_payments:
         if cp.status == PaymentStatus.COMPLETED:
+            completed_at = getattr(cp, "fulfillment_completed_at", None)
+            if completed_at and payment_created_at and completed_at < payment_created_at:
+                continue
             real_competitors.append(cp)
             continue
 
@@ -731,7 +736,9 @@ async def _reconcile_ambiguous_adapt_mutation(
             Payment.created_at.between(p_created - timedelta(days=2), p_created + timedelta(days=2)),
         )
     )).scalars().all()
-    competing_payments = await filter_real_competing_payments(candidate_competing_payments)
+    competing_payments = await filter_real_competing_payments(
+        candidate_competing_payments, payment_created_at=payment.created_at
+    )
     if competing_payments:
         logger.warning(
             "Payment %s has %s competing payments for sub %s; refusing mutation retry",
@@ -2142,7 +2149,9 @@ async def verify_and_fulfill_yookassa_payment(
                                 Payment.created_at.between(p_created - timedelta(days=2), p_created + timedelta(days=2)),
                             )
                         )).scalars().all()
-                        competing_payments = await filter_real_competing_payments(candidate_competing_payments)
+                        competing_payments = await filter_real_competing_payments(
+                            candidate_competing_payments, payment_created_at=p_row.created_at if p_row else None
+                        )
 
                         candidate_admin_logs = (await session.execute(
                             select(AdminActionLog).where(
@@ -2634,6 +2643,15 @@ async def verify_and_fulfill_yookassa_payment(
             except Exception as exc:
                 logger.error("Financial finalization failed for payment %s: %s", provider_payment_id, exc)
                 return False, f"financial_finalization_failed:{exc}"
+
+            try:
+                async with async_session() as session:
+                    completed_payment = await session.get(Payment, payment.id)
+                    if completed_payment and completed_payment.fulfillment_completed_at is None:
+                        completed_payment.fulfillment_completed_at = datetime.utcnow()
+                        await session.commit()
+            except Exception:
+                logger.exception("Could not record fulfillment completion for payment %s", payment.id)
 
             # Post-commit notifications ONLY after financial commit is fully successful
             recurring_profile_rec = None
