@@ -8,6 +8,7 @@ from sqlalchemy import select
 from bot.config import settings
 from bot.database import async_session
 from bot.models import BotSettings, Server
+from bot.services.adapt_api import sanitize_proxy_url_text
 from bot.services.proxy_manager import MarzbanAPI
 from bot.services.relay_health import check_relay_health as check_relay_routes_health
 
@@ -111,11 +112,13 @@ async def _check_xray_nodes(server: Server, session, bot=None) -> None:
 
 
 async def _alert_admins(bot, text: str, repeat: int = 1) -> None:
-    """Send alert to all admins, optionally repeating multiple times."""
+    """Send infrastructure health alert to technical recipients, optionally repeating."""
+    safe_text = sanitize_proxy_url_text(text)
+    recipients = settings.tech_alert_recipient_ids
     for attempt in range(repeat):
-        for admin_id in settings.notification_recipient_ids:
+        for admin_id in recipients:
             try:
-                await bot.send_message(admin_id, text, parse_mode="HTML")
+                await bot.send_message(admin_id, safe_text, parse_mode="HTML")
             except Exception as e:
                 logger.warning(f"Failed to alert admin {admin_id}: {e}")
         if attempt < repeat - 1:
@@ -244,8 +247,12 @@ async def check_server_health(bot=None) -> None:
     logger.info("Running periodic server health check...")
 
     async with async_session() as session:
-        result = await session.execute(select(Server))
-        servers = result.scalars().all()
+        servers: list[Server] = []
+        if settings.marzban_health_check_enabled:
+            result = await session.execute(select(Server))
+            servers = list(result.scalars().all())
+        else:
+            logger.info("Marzban health check skipped (MARZBAN_HEALTH_CHECK_ENABLED=false)")
 
         for server in servers:
             if not server.api_url:

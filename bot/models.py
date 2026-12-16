@@ -452,6 +452,38 @@ class PaymentNotificationOutbox(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class AdaptWebEventOutbox(Base):
+    __tablename__ = "adapt_web_event_outbox"
+    __table_args__ = (
+        UniqueConstraint(
+            "event_type",
+            "subscription_uuid",
+            "external_user_id",
+            name="uq_adapt_web_event_outbox_event_sub_user",
+        ),
+        Index(
+            "ix_adapt_web_event_outbox_due",
+            "status",
+            "next_attempt_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    subscription_uuid: Mapped[str] = mapped_column(String(64), nullable=False)
+    external_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class WebReferralEarning(Base):
     __tablename__ = "web_referral_earnings"
 

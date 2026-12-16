@@ -344,8 +344,10 @@ class Host:
             with urlopen(f'http://127.0.0.1:{port}/api/store/auth/me', timeout=5) as response:
                 require(json.load(response).get('authenticated') is False, 'Webstore authentication health failed')
 
-    def wait_health(self, kind, require_status=True):
-        deadline = time.monotonic() + 30
+    DEFAULT_HEALTH_TIMEOUT_SECONDS = 60
+
+    def wait_health(self, kind, require_status=True, timeout=DEFAULT_HEALTH_TIMEOUT_SECONDS):
+        deadline = time.monotonic() + float(timeout)
         while True:
             try:
                 self.health(kind, require_status=require_status)

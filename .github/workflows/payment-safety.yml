@@ -61,3 +61,7 @@ jobs:
         run: |
           pytest -v tests/test_atomic_balance_safety.py
           pytest -q tests/test_yookassa_payment_safety.py tests/test_webstore_yookassa_reconciliation.py tests/test_webstore_email_auth.py
+
+      - name: Run ops autonomy & alert routing E2E suite
+        run: |
+          pytest -v tests/test_ops_autonomy_e2e.py
