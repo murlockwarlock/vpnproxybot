@@ -2445,23 +2445,51 @@ async def handle_adapt_webhook(request: web.Request) -> web.Response:
     if not event or not subscription_uuid:
         return web.json_response({"ok": True})
 
-    # Web purchases use a deterministic external_user_id.  Forward the signed,
-    # already verified event so a lost /subs/create response cannot strand a
-    # paid customer or cause a duplicate create on retry.
-    if external_user_id.startswith("web_") and settings.webstore_bridge_secret:
+    # Web purchases use a deterministic external_user_id.  Persist the signed,
+    # already verified `subs.created` event in the durable outbox before
+    # attempting immediate delivery so a transient webstore outage or SQLite
+    # lock cannot strand a paid customer or lose the event.
+    if event == "subs.created" and external_user_id.startswith("web_") and settings.webstore_bridge_secret:
+        from bot.services.adapt_web_event_outbox import (
+            enqueue_adapt_web_event,
+            process_adapt_web_event_outbox,
+        )
+
         try:
-            url = f"{settings.webstore_api_base_url.rstrip('/')}/api/store/internal/adapt-event"
-            timeout = aiohttp.ClientTimeout(total=8)
-            async with aiohttp.ClientSession(timeout=timeout) as http:
-                async with http.post(
-                    url,
-                    headers={"X-Internal-Secret": settings.webstore_bridge_secret},
-                    json={"event": event, "data": event_data},
-                ) as response:
-                    if response.status >= 300:
-                        logger.warning("Adapt web event bridge rejected status=%s external_user_id=%s", response.status, external_user_id)
+            async with async_session() as outbox_session:
+                outbox_row = await enqueue_adapt_web_event(
+                    outbox_session,
+                    event_type=event,
+                    subscription_uuid=subscription_uuid,
+                    external_user_id=external_user_id,
+                    event_data=event_data,
+                )
+                await outbox_session.commit()
+                outbox_id = outbox_row.id
         except Exception as exc:
-            logger.warning("Adapt web event bridge failed external_user_id=%s: %s", external_user_id, exc)
+            logger.exception(
+                "Failed to persist Adapt web event outbox row external_user_id=%s: %s",
+                external_user_id,
+                exc,
+            )
+            # Adapt retries webhook delivery for non-2xx responses.
+            return web.Response(status=503, text="Web event persistence unavailable")
+
+        try:
+            await process_adapt_web_event_outbox(
+                request.app.get("bot"),
+                event_id=outbox_id,
+                session_factory=async_session,
+                api_base_url=settings.webstore_api_base_url,
+                bridge_secret=settings.webstore_bridge_secret,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Immediate Adapt web event delivery failed (scheduled for retry) outbox_id=%s external_user_id=%s: %s",
+                outbox_id,
+                external_user_id,
+                type(exc).__name__,
+            )
 
     if event == "subs.created" and external_user_id.startswith("tgpay_"):
         delivered = await _reconcile_adapt_telegram_create(

@@ -52,6 +52,7 @@ from bot.services.payment_logger import plog
 from bot.services.money import kopecks_to_rub_float, rub_to_kopecks
 from bot.services.purchase_intent import encode_intent
 from bot.services.provisioning_issues import AccessProvisionError
+from bot.services.adapt_web_event_outbox import process_adapt_web_event_outbox
 from bot.services.payment_notification_outbox import process_payment_notification_outbox
 from bot.services.subscription_semantics import is_demo_subscription_row, paid_access_clause
 from bot.services.subscription_service import (
@@ -198,6 +199,15 @@ def setup_scheduler(bot):
         id="process_payment_notification_outbox",
         replace_existing=True,
     )
+    if settings.webstore_bridge_secret.strip():
+        scheduler.add_job(
+            process_adapt_web_event_outbox,
+            "interval",
+            seconds=30,
+            args=[bot],
+            id="process_adapt_web_event_outbox",
+            replace_existing=True,
+        )
     if settings.webstore_public_enabled and settings.vhq_partner_api_key.strip():
         scheduler.add_job(
             check_vhq_balance,
@@ -1971,6 +1981,8 @@ async def check_vhq_balance(bot) -> None:
                 f"HTTP статус: {exc.status or '—'}",
                 f"Причина: {exc}",
             ],
+            channel="tech",
+            dedupe_key=f"vhq_balance_err:{exc.status or 'none'}",
         )
         return
     except Exception as exc:
@@ -1979,6 +1991,8 @@ async def check_vhq_balance(bot) -> None:
             bot,
             title="Ошибка проверки баланса VHQ",
             details=[f"Причина: {exc}"],
+            channel="tech",
+            dedupe_key=f"vhq_balance_err:{type(exc).__name__}",
         )
         return
 
@@ -2014,6 +2028,8 @@ async def check_adapt_balance(bot) -> None:
                 f"HTTP статус: {exc.status or '—'}",
                 f"Причина: {exc}",
             ],
+            channel="tech",
+            dedupe_key=f"adapt_balance_err:{exc.status or 'none'}",
         )
         return
     except Exception as exc:
@@ -2022,6 +2038,8 @@ async def check_adapt_balance(bot) -> None:
             bot,
             title="Ошибка проверки баланса Adapt",
             details=[f"Причина: {exc}"],
+            channel="tech",
+            dedupe_key=f"adapt_balance_err:{type(exc).__name__}",
         )
         return
 
@@ -2093,6 +2111,9 @@ async def check_webstore_health(bot) -> None:
                 f"URL: {health_url}",
                 f"Время UTC: {now.isoformat(timespec='seconds')}",
             ],
+            channel="tech",
+            dedupe_key="webstore_health:up",
+            cooldown_seconds=0,
         )
     elif not ok and previous != "down":
         await notify_admins_issue(
@@ -2104,6 +2125,9 @@ async def check_webstore_health(bot) -> None:
                 f"Попыток: {max_attempts}",
                 f"Время UTC: {now.isoformat(timespec='seconds')}",
             ],
+            channel="tech",
+            dedupe_key="webstore_health:down",
+            cooldown_seconds=0,
         )
 
 

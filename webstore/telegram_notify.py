@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 
 import aiohttp
 
@@ -33,12 +34,14 @@ async def send_telegram_notifications(
     *,
     parse_mode: str = "HTML",
     disable_web_page_preview: bool = False,
+    api_base_url: str | None = None,
 ) -> int:
     recipients = sorted({int(item) for item in recipient_ids if item})
     if not bot_token or not recipients:
         return 0
 
-    api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    base_url = (api_base_url or os.getenv("TELEGRAM_API_BASE_URL") or "https://api.telegram.org").strip().rstrip("/")
+    api_url = f"{base_url}/bot{bot_token}/sendMessage"
     delivered = 0
     timeout = aiohttp.ClientTimeout(total=15)
     try:

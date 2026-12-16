@@ -162,6 +162,7 @@ class WebStoreSettings:
     owner_ids: list[int] = field(
         default_factory=lambda: _env_admin_ids("OWNER_IDS", os.getenv("ADMIN_IDS", ""))
     )
+    tech_alert_ids: list[int] = field(default_factory=lambda: _env_admin_ids("TECH_ALERT_IDS"))
     telegram_proxy: str = field(
         default_factory=lambda: os.getenv("TELEGRAM_PROXY", "").strip().strip('"').strip("'")
     )
@@ -244,6 +245,18 @@ class WebStoreSettings:
         except Exception:
             pass
         return sorted(ids)
+
+    @property
+    def tech_alert_recipient_ids(self) -> list[int]:
+        if self.tech_alert_ids:
+            return sorted(set(self.tech_alert_ids))
+        try:
+            from bot.config import settings as bot_settings
+            if bot_settings.tech_alert_ids:
+                return sorted(set(bot_settings.tech_alert_ids))
+        except Exception:
+            pass
+        return self.notification_recipient_ids
 
     @property
     def bot_handle(self) -> str:

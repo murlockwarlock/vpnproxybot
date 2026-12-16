@@ -9,14 +9,28 @@ import logging
 from aiogram import Bot
 
 from bot.config import settings
+from bot.services.adapt_api import sanitize_proxy_url_text
+from bot.services.alert_routing import (
+    AlertDeduplicator,
+    default_alert_deduplicator,
+    redact_sensitive_text,
+)
 
 logger = logging.getLogger(__name__)
 
 
-async def _send_admin_text(bot: Bot, text: str) -> bool:
-    admin_ids = set(settings.admin_ids)
-    admin_ids.update(settings.owner_ids)
-    admin_ids.update(settings.support_agent_ids)
+async def _send_admin_text(
+    bot: Bot,
+    text: str,
+    *,
+    recipient_ids: list[int] | set[int] | None = None,
+) -> bool:
+    if recipient_ids is None:
+        admin_ids = set(settings.admin_ids)
+        admin_ids.update(settings.owner_ids)
+        admin_ids.update(settings.support_agent_ids)
+    else:
+        admin_ids = {int(item) for item in recipient_ids if item}
     if not admin_ids:
         logger.warning("No admin IDs configured for admin notification")
         return False
@@ -154,10 +168,49 @@ async def notify_admins_issue(
     *,
     title: str,
     details: list[str],
+    channel: str = "ops",
+    dedupe_key: str | None = None,
+    cooldown_seconds: float | None = None,
+    deduplicator: AlertDeduplicator | None = None,
 ) -> bool:
-    """Broadcast an operational issue to all admins."""
-    safe_details = [html.escape(line) for line in details if line]
-    text = f"🚨 <b>{html.escape(title)}</b>"
+    """Broadcast an operational (`ops`) or technical (`tech`) issue to staff."""
+    if channel not in ("ops", "tech"):
+        raise ValueError(f"Unsupported alert channel: {channel!r}")
+
+    is_tech = channel == "tech"
+    recipients = (
+        settings.tech_alert_recipient_ids
+        if is_tech
+        else settings.notification_recipient_ids
+    )
+    signature = dedupe_key if dedupe_key is not None else (title if is_tech else None)
+    gate = deduplicator or default_alert_deduplicator
+    suppressed = 0
+    revert_token = None
+    if signature is not None:
+        allowed, suppressed, revert_token = gate.acquire(
+            f"bot_{channel}",
+            signature,
+            cooldown_seconds=cooldown_seconds,
+        )
+        if not allowed:
+            logger.info(
+                "Bot alert suppressed by cooldown channel=%s signature=%s",
+                channel,
+                signature,
+            )
+            return False
+
+    sanitizer = redact_sensitive_text if is_tech else sanitize_proxy_url_text
+    safe_title = sanitizer(title)
+    safe_details = [html.escape(sanitizer(line)) for line in details if line]
+    text = f"🚨 <b>{html.escape(safe_title)}</b>"
     if safe_details:
         text += "\n\n" + "\n".join(safe_details)
-    return await _send_admin_text(bot, text)
+    if suppressed > 0:
+        text += f"\n\n<i>(+{suppressed} аналогичных пропущено)</i>"
+
+    sent = await _send_admin_text(bot, text, recipient_ids=recipients)
+    if not sent and revert_token is not None:
+        gate.revert(revert_token)
+    return sent

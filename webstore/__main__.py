@@ -58,48 +58,60 @@ async def on_shutdown(app: web.Application) -> None:
     _arm_shutdown_watchdog()
 
 
-def main() -> None:
-    @web.middleware
-    async def error_alert_middleware(request: web.Request, handler):
-        try:
-            response = await handler(request)
-        except web.HTTPException as exc:
-            if exc.status >= 500:
-                await notify_webstore_error(
-                    "Webstore HTTP error",
-                    details=[
-                        f"Method: {request.method}",
-                        f"Path: {request.path_qs}",
-                        f"Status: {exc.status}",
-                        f"Reason: {exc.reason}",
-                    ],
-                    exc=exc,
-                )
-            raise
-        except Exception as exc:
-            logger.exception("Unhandled webstore request error: %s %s", request.method, request.path_qs)
+def _request_route_signature(request: web.Request) -> str:
+    route = request.match_info.route if request.match_info else None
+    resource = getattr(route, "resource", None) if route is not None else None
+    canonical = getattr(resource, "canonical", None) if resource is not None else None
+    return str(canonical or request.path)
+
+
+@web.middleware
+async def error_alert_middleware(request: web.Request, handler):
+    route_sig = _request_route_signature(request)
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        if exc.status >= 500:
             await notify_webstore_error(
-                "Webstore unhandled request error",
+                "Webstore HTTP error",
                 details=[
                     f"Method: {request.method}",
-                    f"Path: {request.path_qs}",
-                    f"Remote: {request.remote}",
+                    f"Path: {request.path}",
+                    f"Status: {exc.status}",
+                    f"Reason: {exc.reason}",
                 ],
                 exc=exc,
+                dedupe_key=f"http:{request.method}:{route_sig}:{exc.status}",
             )
-            raise
+        raise
+    except Exception as exc:
+        logger.exception("Unhandled webstore request error: %s %s", request.method, request.path_qs)
+        await notify_webstore_error(
+            "Webstore unhandled request error",
+            details=[
+                f"Method: {request.method}",
+                f"Path: {request.path}",
+                f"Remote: {request.remote}",
+            ],
+            exc=exc,
+            dedupe_key=f"unhandled:{request.method}:{route_sig}:{type(exc).__name__}",
+        )
+        raise
 
-        if response.status >= 500:
-            await notify_webstore_error(
-                "Webstore 5xx response",
-                details=[
-                    f"Method: {request.method}",
-                    f"Path: {request.path_qs}",
-                    f"Status: {response.status}",
-                ],
-            )
-        return response
+    if response.status >= 500:
+        await notify_webstore_error(
+            "Webstore 5xx response",
+            details=[
+                f"Method: {request.method}",
+                f"Path: {request.path}",
+                f"Status: {response.status}",
+            ],
+            dedupe_key=f"status:{request.method}:{route_sig}:{response.status}",
+        )
+    return response
 
+
+def main() -> None:
     app = web.Application(middlewares=[error_alert_middleware])
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)

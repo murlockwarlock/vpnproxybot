@@ -123,6 +123,8 @@ class ErrorFeedbackMiddleware(BaseMiddleware):
                             f"Тип события: {type(event).__name__}",
                             f"Ошибка: {type(exc).__name__}: {exc}",
                         ],
+                        channel="tech",
+                        dedupe_key=f"tg_handler:{type(event).__name__}:{type(exc).__name__}",
                     )
                 except Exception:
                     logger.exception("Failed to notify staff about Telegram handler error")

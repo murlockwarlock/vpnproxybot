@@ -106,6 +106,7 @@ class Settings:
     support_agent_ids: list[int] = field(
         default_factory=lambda: _env_admin_ids("SUPPORT_AGENT_IDS", os.getenv("ADMIN_IDS", ""))
     )
+    tech_alert_ids: list[int] = field(default_factory=lambda: _env_admin_ids("TECH_ALERT_IDS"))
     support_username: str = field(default_factory=_default_support_username)
 
     # Database
@@ -365,6 +366,9 @@ class Settings:
     run_payment_webhook: bool = field(
         default_factory=lambda: _env_bool("RUN_PAYMENT_WEBHOOK", True)
     )
+    marzban_health_check_enabled: bool = field(
+        default_factory=lambda: _env_bool("MARZBAN_HEALTH_CHECK_ENABLED", True)
+    )
 
     def is_admin(self, user_id: int) -> bool:
         return user_id in self.admin_ids
@@ -372,6 +376,12 @@ class Settings:
     @property
     def notification_recipient_ids(self) -> list[int]:
         return sorted(set(self.admin_ids) | set(self.owner_ids) | set(self.support_agent_ids))
+
+    @property
+    def tech_alert_recipient_ids(self) -> list[int]:
+        if self.tech_alert_ids:
+            return sorted(set(self.tech_alert_ids))
+        return self.notification_recipient_ids
 
 
 settings = Settings()

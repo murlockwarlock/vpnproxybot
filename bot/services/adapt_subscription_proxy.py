@@ -13,11 +13,16 @@ ensuring we only proxy UUIDs we own.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
+import gzip
+import hashlib
 from html import escape
 import ipaddress
 import json
 import logging
-from typing import Any, Iterable, Mapping
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote, urlparse
 
 import aiohttp
@@ -63,6 +68,185 @@ _BLOCKED_FORWARD_HEADERS = {
     "if-none-match",
     "if-modified-since",
 }
+_REVOCATION_HTTP_STATUSES = frozenset({401, 403, 404, 410})
+_DEFAULT_STALE_CACHE_MAX_ENTRIES = 256
+_DEFAULT_STALE_CACHE_MAX_AGE_SECONDS = 6 * 3600
+
+
+@dataclass(frozen=True)
+class _SubscriptionUserInfo:
+    upload: int
+    download: int
+    total: int
+    expire: int
+
+    def is_valid_at(self, now: float) -> bool:
+        if self.expire > 0 and now >= self.expire:
+            return False
+        if self.total > 0 and (self.upload + self.download) >= self.total:
+            return False
+        return True
+
+
+def _parse_subscription_userinfo(header_value: str | None) -> _SubscriptionUserInfo | None:
+    """Strictly parse `subscription-userinfo` counters; returns None if missing/malformed."""
+    if not header_value or not isinstance(header_value, str):
+        return None
+    parsed: dict[str, int] = {}
+    for part in header_value.split(";"):
+        chunk = part.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            return None
+        key, raw_val = chunk.split("=", 1)
+        key = key.strip().lower()
+        raw_val = raw_val.strip()
+        if key not in ("upload", "download", "total", "expire"):
+            continue
+        if not raw_val or not (raw_val.isascii() and raw_val.isdigit()):
+            return None
+        parsed[key] = int(raw_val)
+    if not {"upload", "download", "total", "expire"} <= parsed.keys():
+        return None
+    return _SubscriptionUserInfo(
+        upload=parsed["upload"],
+        download=parsed["download"],
+        total=parsed["total"],
+        expire=parsed["expire"],
+    )
+
+
+@dataclass(frozen=True)
+class _StaleCacheEntry:
+    adapt_uuid: str
+    compressed_body: bytes
+    headers: dict[str, str]
+    userinfo: _SubscriptionUserInfo
+    stored_at: float
+
+
+class StaleSubscriptionCache:
+    """Bounded, gzip-compressed stale-on-error cache for Adapt subscription payloads.
+
+    Entries are keyed by `(adapt_uuid, x-hwid, user-agent, sorted_query)` and
+    are never served without first attempting an upstream fetch. `x-hwid` must
+    be non-empty so unauthenticated or new-device requests cannot bypass
+    upstream device-limit registration.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _DEFAULT_STALE_CACHE_MAX_ENTRIES,
+        max_stale_seconds: float = _DEFAULT_STALE_CACHE_MAX_AGE_SECONDS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.max_stale_seconds = max(0.0, float(max_stale_seconds))
+        self._clock = clock
+        self._entries: OrderedDict[str, _StaleCacheEntry] = OrderedDict()
+
+    @staticmethod
+    def _make_key(
+        adapt_uuid: str,
+        hwid: str,
+        user_agent: str,
+        query_items: Sequence[tuple[str, str]],
+    ) -> str:
+        raw = json.dumps(
+            [adapt_uuid.strip().lower(), hwid, user_agent, sorted((k, v) for k, v in query_items)],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def store(
+        self,
+        *,
+        adapt_uuid: str,
+        hwid: str,
+        user_agent: str,
+        query_items: Sequence[tuple[str, str]],
+        body: bytes,
+        headers: Mapping[str, str],
+    ) -> bool:
+        if not hwid or not body:
+            return False
+        content_type = str(headers.get("content-type", "")).lower()
+        if "text/html" in content_type:
+            return False
+        key = self._make_key(adapt_uuid, hwid, user_agent, query_items)
+        userinfo = _parse_subscription_userinfo(headers.get("subscription-userinfo"))
+        now = float(self._clock())
+        if userinfo is None or not userinfo.is_valid_at(now):
+            self._entries.pop(key, None)
+            return False
+
+        cached_headers = {
+            k: v
+            for k, v in headers.items()
+            if k.lower() != "x-darimiru-cache"
+        }
+        entry = _StaleCacheEntry(
+            adapt_uuid=adapt_uuid.strip().lower(),
+            compressed_body=gzip.compress(body, compresslevel=6),
+            headers=cached_headers,
+            userinfo=userinfo,
+            stored_at=now,
+        )
+        self._entries[key] = entry
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+        return True
+
+    def get_if_valid(
+        self,
+        *,
+        adapt_uuid: str,
+        hwid: str,
+        user_agent: str,
+        query_items: Sequence[tuple[str, str]],
+    ) -> tuple[bytes, dict[str, str], float] | None:
+        if not hwid:
+            return None
+        key = self._make_key(adapt_uuid, hwid, user_agent, query_items)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        now = float(self._clock())
+        age = max(0.0, now - entry.stored_at)
+        if age > self.max_stale_seconds or not entry.userinfo.is_valid_at(now):
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        body = gzip.decompress(entry.compressed_body)
+        out_headers = dict(entry.headers)
+        out_headers["cache-control"] = "no-cache"
+        out_headers["X-Darimiru-Cache"] = "STALE"
+        return body, out_headers, age
+
+    def invalidate_uuid(self, adapt_uuid: str) -> int:
+        target = adapt_uuid.strip().lower()
+        to_remove = [k for k, entry in self._entries.items() if entry.adapt_uuid == target]
+        for key in to_remove:
+            self._entries.pop(key, None)
+        return len(to_remove)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_STALE_CACHE = StaleSubscriptionCache()
+
+
+def clear_stale_subscription_cache() -> None:
+    """Drop all entries from the module-level stale-on-error cache."""
+    _STALE_CACHE.clear()
 
 
 def _header_text(value: str) -> str:
@@ -326,24 +510,72 @@ async def fetch_adapt_mirror_payload(
     *,
     request_headers: Mapping[str, str] | None = None,
     query_params: Mapping[str, str] | None = None,
+    stale_cache: StaleSubscriptionCache | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     """Fetch the upstream Adapt subscription response and return (status, body, headers).
 
-    We pass through relevant headers from the upstream response.
+    Always attempts the upstream fetch first. Only when upstream fails with a
+    transport error, timeout, or 5xx status AND the caller sent a non-empty
+    `x-hwid` matching a valid, unexpired, within-quota cached entry will a
+    `STALE` 200 payload be returned.
     """
     upstream_url = f"{_ADAPT_UPSTREAM_BASE}/{adapt_uuid}"
     forward_headers: dict[str, str] = {}
+    hwid = ""
+    user_agent = ""
     if request_headers:
         for k, v in request_headers.items():
-            if k.lower() not in _BLOCKED_FORWARD_HEADERS:
+            kl = k.lower()
+            if kl == "x-hwid":
+                hwid = str(v).strip()
+            elif kl == "user-agent":
+                user_agent = str(v).strip()
+            if kl not in _BLOCKED_FORWARD_HEADERS:
                 forward_headers[k] = v
+    query_items = sorted((str(k), str(v)) for k, v in query_params.items()) if query_params else []
+    cache = stale_cache if stale_cache is not None else _STALE_CACHE
 
-    status, body, resp_headers = await _fetch_adapt_upstream(
-        adapt_uuid,
-        upstream_url,
-        headers=forward_headers,
-        params=query_params,
-    )
+    def _try_stale(reason: str) -> tuple[int, bytes, dict[str, str]] | None:
+        if not hwid:
+            return None
+        hit = cache.get_if_valid(
+            adapt_uuid=adapt_uuid,
+            hwid=hwid,
+            user_agent=user_agent,
+            query_items=query_items,
+        )
+        if hit is None:
+            return None
+        cached_body, cached_headers, age = hit
+        logger.warning(
+            "Adapt upstream failed (%s); serving STALE cache uuid=%s age=%.1fs bytes=%d",
+            reason,
+            adapt_uuid,
+            age,
+            len(cached_body),
+        )
+        return 200, cached_body, cached_headers
+
+    try:
+        status, body, resp_headers = await _fetch_adapt_upstream(
+            adapt_uuid,
+            upstream_url,
+            headers=forward_headers,
+            params=query_params,
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        stale = _try_stale(type(exc).__name__)
+        if stale is not None:
+            return stale
+        raise
+
+    if status in _REVOCATION_HTTP_STATUSES:
+        cache.invalidate_uuid(adapt_uuid)
+    elif status >= 500:
+        stale = _try_stale(f"http_{status}")
+        if stale is not None:
+            return stale
+
     original_body = body
     if status == 200:
         content_type = resp_headers.get("content-type", "").lower()
@@ -392,6 +624,16 @@ async def fetch_adapt_mirror_payload(
         )
     if settings.subscription_announce_url:
         out_headers["announce-url"] = settings.subscription_announce_url
+    if status == 200 and hwid and "text/html" not in resp_headers.get("content-type", "").lower() and body:
+        stored = cache.store(
+            adapt_uuid=adapt_uuid,
+            hwid=hwid,
+            user_agent=user_agent,
+            query_items=query_items,
+            body=body,
+            headers=out_headers,
+        )
+        out_headers["X-Darimiru-Cache"] = "MISS" if stored else "BYPASS"
     return status, body, out_headers
 
 
