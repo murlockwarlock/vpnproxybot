@@ -323,17 +323,42 @@ def test_nginx_adapt_sub_and_gost_parsers(tmp_path):
     )
     assert mon.check_adapt_sub_errors(log_path, now=now).ok is True
 
-    # 2/12 (499 + 502) = 16.7% > 15% -> FIRING.
+    # 6/27 client aborts (499 = 22.2%) with 0 server 5xx -> OK (must not page on single flaky client).
     log_path.write_text(
-        "\n".join([line(2, 200) for _ in range(10)] + [line(2, 499), line(1, 502)]),
+        "\n".join([line(2, 200) for _ in range(21)] + [line(1, 499) for _ in range(6)]),
         encoding="utf-8",
     )
-    r_bad = mon.check_adapt_sub_errors(log_path, now=now)
-    assert r_bad.ok is False and r_bad.details["total"] == 12 and r_bad.details["errors"] == 2
+    r_499_ok = mon.check_adapt_sub_errors(log_path, now=now)
+    assert r_499_ok.ok is True
+    assert r_499_ok.details["errors_5xx"] == 0 and r_499_ok.details["errors_499"] == 6
 
-    # 1/12 = 8.3% -> OK.
+    # 9/15 client aborts (499 = 60%) below min_samples_499=20 -> OK.
     log_path.write_text(
-        "\n".join([line(2, 200) for _ in range(11)] + [line(1, 499)]),
+        "\n".join([line(2, 200) for _ in range(6)] + [line(1, 499) for _ in range(9)]),
+        encoding="utf-8",
+    )
+    assert mon.check_adapt_sub_errors(log_path, now=now).ok is True
+
+    # 9/20 client aborts (499 = 45% > 40%, >= 20) -> FIRING.
+    log_path.write_text(
+        "\n".join([line(2, 200) for _ in range(11)] + [line(1, 499) for _ in range(9)]),
+        encoding="utf-8",
+    )
+    r_499_bad = mon.check_adapt_sub_errors(log_path, now=now)
+    assert r_499_bad.ok is False and "499" in r_499_bad.summary and r_499_bad.details["errors_5xx"] == 0
+
+    # 2/12 server 502 (16.7% > 15%, >= 10) -> FIRING.
+    log_path.write_text(
+        "\n".join([line(2, 200) for _ in range(10)] + [line(2, 502), line(1, 502)]),
+        encoding="utf-8",
+    )
+    r_5xx_bad = mon.check_adapt_sub_errors(log_path, now=now)
+    assert r_5xx_bad.ok is False and r_5xx_bad.details["total"] == 12 and r_5xx_bad.details["errors_5xx"] == 2
+    assert "5xx" in r_5xx_bad.summary
+
+    # 1/12 server 502 (8.3% <= 15%) -> OK.
+    log_path.write_text(
+        "\n".join([line(2, 200) for _ in range(11)] + [line(1, 502)]),
         encoding="utf-8",
     )
     assert mon.check_adapt_sub_errors(log_path, now=now).ok is True

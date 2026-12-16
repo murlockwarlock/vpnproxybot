@@ -39,11 +39,24 @@ _DEFAULT_STATE_FILE = "/var/lib/darimiru-monitor/state.json"
 _DEFAULT_REMINDER_SECONDS = 3600.0
 _NGINX_TAIL_BYTES = 4 * 1024 * 1024
 
-_ADAPT_SUB_MIN_SAMPLES = 10
-_ADAPT_SUB_MAX_ERROR_RATE = 0.15
+_ADAPT_SUB_MIN_SAMPLES_5XX = 10
+_ADAPT_SUB_MAX_RATE_5XX = 0.15
+_ADAPT_SUB_MIN_SAMPLES_499 = 20
+_ADAPT_SUB_MAX_RATE_499 = 0.40
 _GOST_MIN_SAMPLES = 20
 _GOST_MAX_ERROR_RATE = 0.10
 _MIN_CERT_DAYS = 14.0
+_MSK_TZ = timezone(timedelta(hours=3))
+
+_CHECK_LABELS_RU = {
+    "services": "сервисы",
+    "web_stuck_orders": "зависшие заказы Webstore",
+    "bot_stuck_payments": "зависшие платежи бота",
+    "adapt_web_outbox": "очередь вебхуков Adapt",
+    "adapt_sub_errors": "обновление подписок Adapt",
+    "gost_timeouts": "туннель gost",
+    "https_endpoints": "HTTPS и TLS-сертификаты",
+}
 
 _MONTHS = {
     "Jan": 1,
@@ -383,18 +396,21 @@ def check_adapt_sub_errors(
     *,
     now: datetime,
     window_minutes: int = 15,
-    min_samples: int = _ADAPT_SUB_MIN_SAMPLES,
-    max_error_rate: float = _ADAPT_SUB_MAX_ERROR_RATE,
+    min_samples_5xx: int = _ADAPT_SUB_MIN_SAMPLES_5XX,
+    max_rate_5xx: float = _ADAPT_SUB_MAX_RATE_5XX,
+    min_samples_499: int = _ADAPT_SUB_MIN_SAMPLES_499,
+    max_rate_499: float = _ADAPT_SUB_MAX_RATE_499,
 ) -> CheckResult:
     if not nginx_log.is_file():
-        return CheckResult("adapt_sub_errors", False, f"nginx log missing: {nginx_log.name}", {})
+        return CheckResult("adapt_sub_errors", False, f"нет лога nginx: {nginx_log.name}", {})
     cutoff = now.astimezone(timezone.utc) - timedelta(minutes=window_minutes)
     total = 0
-    errors = 0
+    errors_5xx = 0
+    errors_499 = 0
     try:
         text = _read_tail_text(nginx_log)
     except Exception as exc:
-        return CheckResult("adapt_sub_errors", False, f"nginx log read error: {redact_text(exc)}", {})
+        return CheckResult("adapt_sub_errors", False, f"ошибка чтения лога nginx: {redact_text(exc)}", {})
 
     for line in text.splitlines():
         if "/vpnbot/adapt-sub/" not in line:
@@ -414,23 +430,53 @@ def check_adapt_sub_errors(
             continue
         total += 1
         status = int(status_s)
-        if status == 499 or status >= 500:
-            errors += 1
+        if status >= 500:
+            errors_5xx += 1
+        elif status == 499:
+            errors_499 += 1
 
-    rate = (errors / total) if total > 0 else 0.0
-    if total < min_samples:
+    rate_5xx = (errors_5xx / total) if total > 0 else 0.0
+    rate_499 = (errors_499 / total) if total > 0 else 0.0
+    details = {
+        "total": total,
+        "errors_5xx": errors_5xx,
+        "errors_499": errors_499,
+        "rate_5xx": round(rate_5xx, 4),
+        "rate_499": round(rate_499, 4),
+    }
+
+    breaches: list[str] = []
+    if total >= min_samples_5xx and rate_5xx > max_rate_5xx:
+        breaches.append(
+            f"серверные 5xx: {errors_5xx}/{total} ({rate_5xx * 100:.1f}%, лимит {max_rate_5xx * 100:.0f}%)"
+        )
+    if total >= min_samples_499 and rate_499 > max_rate_499:
+        breaches.append(
+            f"массовые обрывы клиентов (499): {errors_499}/{total} ({rate_499 * 100:.1f}%, лимит {max_rate_499 * 100:.0f}%)"
+        )
+
+    if breaches:
+        summary = f"за {window_minutes} мин — " + "; ".join(breaches)
+        if not any("5xx" in b for b in breaches):
+            summary += f"; 5xx: {errors_5xx}/{total}"
+        if not any("499" in b for b in breaches):
+            summary += f"; обрывы клиентов (499): {errors_499}/{total}"
+        return CheckResult("adapt_sub_errors", False, summary, details)
+
+    if total < min_samples_5xx:
         return CheckResult(
             "adapt_sub_errors",
             True,
-            f"{errors}/{total} errors in {window_minutes}m (below min_samples={min_samples})",
-            {"total": total, "errors": errors, "rate": round(rate, 4)},
+            f"за {window_minutes} мин: 5xx {errors_5xx}/{total}, обрывы клиентов (499) {errors_499}/{total} "
+            f"(мало запросов, минимум {min_samples_5xx})",
+            details,
         )
-    ok = rate <= max_error_rate
     return CheckResult(
         "adapt_sub_errors",
-        ok,
-        f"{errors}/{total} ({rate * 100:.1f}%) errors in {window_minutes}m (limit {max_error_rate * 100:.0f}%)",
-        {"total": total, "errors": errors, "rate": round(rate, 4)},
+        True,
+        f"за {window_minutes} мин: 5xx {errors_5xx}/{total} ({rate_5xx * 100:.1f}%), "
+        f"обрывы клиентов (499) {errors_499}/{total} ({rate_499 * 100:.1f}%)",
+        details,
     )
 
 
@@ -663,16 +709,18 @@ def save_state_atomic(path: Path, state: dict[str, Any]) -> None:
 
 
 def _format_alert(kind: str, result: CheckResult, now: datetime) -> str:
-    safe_name = html.escape(result.name)
+    label = _CHECK_LABELS_RU.get(result.name, result.name)
+    safe_label = html.escape(label)
     safe_summary = html.escape(redact_text(result.summary))
-    ts = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    ts_msk = now.astimezone(_MSK_TZ).strftime("%Y-%m-%d %H:%M:%S МСК")
+    ts_utc = now.astimezone(timezone.utc).strftime("%H:%M:%S UTC")
     if kind == "firing":
-        header = f"🚨 <b>Монитор Darimiru: сбой {safe_name}</b>"
+        header = f"🚨 <b>Монитор Darimiru: {safe_label}</b>"
     elif kind == "reminder":
-        header = f"⏰ <b>Монитор Darimiru: проблема сохраняется ({safe_name})</b>"
+        header = f"⏰ <b>Монитор Darimiru: сохраняется сбой ({safe_label})</b>"
     else:
-        header = f"✅ <b>Восстановлено: {safe_name}</b>"
-    return f"{header}\n\n{safe_summary}\nВремя: <code>{ts}</code>"
+        header = f"✅ <b>Восстановлено: {safe_label}</b>"
+    return f"{header}\n\n{safe_summary}\nВремя: <code>{ts_msk} ({ts_utc})</code>"
 
 
 def run_monitor_cycle(
