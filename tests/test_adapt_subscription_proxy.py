@@ -360,3 +360,131 @@ async def test_fetch_adapt_mirror_payload_falls_back_direct_on_proxy_http_503(mo
     assert body == b"direct-503-ok"
     assert len(factory.calls) == 3
     assert "proxy" not in factory.calls[2][1]
+
+
+# ── inject_subscription_direct_routing ────────────────────────────────────────
+
+def test_inject_subscription_direct_routing_xray_json_list_and_idempotent():
+    import json
+    from bot.services.adapt_subscription_proxy import (
+        _DIRECT_SUBSCRIPTION_RULE_TAG,
+        inject_subscription_direct_routing,
+    )
+
+    payload = [
+        {
+            "outbounds": [
+                {"protocol": "vless", "tag": "proxy"},
+                {"protocol": "freedom", "tag": "direct"},
+            ],
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "inboundTag": ["primary"], "balancerTag": "primary-select"},
+                    {"type": "field", "domain": ["domain:push.apple.com"], "outboundTag": "direct"},
+                    {"type": "field", "network": "tcp,udp", "balancerTag": "fragment-select"},
+                ],
+            },
+        },
+        {
+            "outbounds": [{"protocol": "freedom", "tag": "direct-out"}],
+            "routing": {"rules": []},
+        },
+        {
+            # No freedom outbound: must be left untouched so no dangling outboundTag is created
+            "outbounds": [{"protocol": "vless", "tag": "proxy"}],
+            "routing": {"rules": []},
+        },
+    ]
+    raw = json.dumps(payload, indent=2).encode("utf-8")
+
+    with patch("bot.services.adapt_subscription_proxy.settings") as mock_settings:
+        mock_settings.adapt_subscription_base_url = "https://darimiru.xyz"
+        mock_settings.subscription_base_url = "https://darimiru.ru"
+        mock_settings.base_webhook_url = "https://darimiru.ru/vpnbot"
+        mock_settings.public_webstore_base_url = "https://127.0.0.1:8900"
+        updated = inject_subscription_direct_routing(raw, content_type="application/json")
+        # Second pass must be a no-op (exact same bytes)
+        assert inject_subscription_direct_routing(updated, content_type="application/json") == updated
+
+    parsed = json.loads(updated.decode("utf-8"))
+    assert parsed[0]["routing"]["rules"][0] == {
+        "type": "field",
+        "ruleTag": _DIRECT_SUBSCRIPTION_RULE_TAG,
+        "domain": ["domain:darimiru.ru", "domain:darimiru.xyz"],
+        "outboundTag": "direct",
+    }
+    assert parsed[1]["routing"]["rules"][0]["outboundTag"] == "direct-out"
+    assert parsed[2]["routing"]["rules"] == []
+
+
+def test_inject_subscription_direct_routing_ignores_plain_text_and_invalid_json():
+    from bot.services.adapt_subscription_proxy import inject_subscription_direct_routing
+
+    plain = b"vless://uuid@example.com:443#Test\n"
+    assert inject_subscription_direct_routing(plain, content_type="text/plain", domains=["darimiru.xyz"]) == plain
+
+    broken = b"[{not valid json"
+    assert inject_subscription_direct_routing(broken, content_type="application/json", domains=["darimiru.xyz"]) == broken
+
+
+def test_inject_subscription_direct_routing_inserts_even_if_direct_rule_is_after_balancer():
+    import json
+    from bot.services.adapt_subscription_proxy import inject_subscription_direct_routing
+
+    payload = {
+        "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["primary"], "balancerTag": "primary-select"},
+                {"type": "field", "domain": ["domain:darimiru.xyz"], "outboundTag": "direct"},
+            ]
+        },
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    updated = json.loads(inject_subscription_direct_routing(raw, domains=["darimiru.xyz"]).decode("utf-8"))
+    assert updated["routing"]["rules"][0]["domain"] == ["domain:darimiru.xyz"]
+    assert updated["routing"]["rules"][0]["outboundTag"] == "direct"
+
+
+@pytest.mark.asyncio
+async def test_fetch_adapt_mirror_payload_injects_direct_routing_and_drops_etag(monkeypatch):
+    import json
+    from bot.services import adapt_subscription_proxy
+
+    _clear_proxy_env(monkeypatch)
+    upstream_json = json.dumps([
+        {
+            "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+            "routing": {"rules": []},
+        }
+    ]).encode("utf-8")
+    resp = _StubResp(
+        200,
+        upstream_json,
+        headers={"Content-Type": "application/json; charset=utf-8", "ETag": '"v1"'},
+    )
+    factory = _StubSessionFactory([resp])
+
+    with (
+        patch.object(adapt_subscription_proxy.aiohttp, "ClientSession", factory),
+        patch.object(adapt_subscription_proxy, "settings") as mock_settings,
+    ):
+        mock_settings.adapt_subscription_base_url = "https://darimiru.xyz"
+        mock_settings.subscription_base_url = "https://darimiru.ru"
+        mock_settings.base_webhook_url = ""
+        mock_settings.public_webstore_base_url = ""
+        mock_settings.subscription_profile_title = ""
+        mock_settings.subscription_support_url = ""
+        mock_settings.subscription_profile_web_page_url = ""
+        mock_settings.subscription_announce = ""
+        mock_settings.subscription_announce_url = ""
+        status, body, headers = await adapt_subscription_proxy.fetch_adapt_mirror_payload(
+            "00000000-0000-0000-0000-000000000008"
+        )
+
+    assert status == 200
+    assert "etag" not in headers
+    assert headers["cache-control"] == "no-cache"
+    parsed = json.loads(body.decode("utf-8"))
+    assert parsed[0]["routing"]["rules"][0]["domain"] == ["domain:darimiru.ru", "domain:darimiru.xyz"]
