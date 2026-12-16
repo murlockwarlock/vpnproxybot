@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 from html import escape
+import ipaddress
+import json
 import logging
-from typing import Any, Mapping
-from urllib.parse import quote
+from typing import Any, Iterable, Mapping
+from urllib.parse import quote, urlparse
 
 import aiohttp
 
@@ -33,6 +35,10 @@ _PROXY_ATTEMPT_TIMEOUTS = (
 )
 _DIRECT_FALLBACK_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3, sock_read=6)
 _ADAPT_UPSTREAM_BASE = "https://network-api.adaptgroup.app/sub"
+_DIRECT_SUBSCRIPTION_RULE_TAG = "subscription-mirror-direct"
+_RESTRICTIVE_ROUTING_KEYS = frozenset(
+    {"ip", "port", "sourcePort", "protocol", "network", "inboundTag", "source", "user", "attrs", "balancerTag"}
+)
 
 _PASSTHROUGH_HEADERS = {
     "content-type",
@@ -103,6 +109,149 @@ def get_adapt_display_key(subscription: Any) -> str | None:
     if uuid:
         return build_adapt_mirror_url(uuid)
     return None
+
+
+def _get_subscription_direct_domains() -> tuple[str, ...]:
+    """Return trusted mirror domains configured for this bot instance."""
+    domains: set[str] = set()
+    for attr in (
+        "adapt_subscription_base_url",
+        "subscription_base_url",
+        "base_webhook_url",
+        "public_webstore_base_url",
+    ):
+        raw = getattr(settings, attr, None)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        candidate = raw.strip()
+        parsed = urlparse(candidate if "://" in candidate else f"https://{candidate}")
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host or host == "localhost" or "." not in host:
+            continue
+        try:
+            ipaddress.ip_address(host)
+            continue
+        except ValueError:
+            pass
+        domains.add(host)
+    return tuple(sorted(domains))
+
+
+def _find_freedom_outbound_tag(config: Mapping[str, Any]) -> str | None:
+    outbounds = config.get("outbounds")
+    if not isinstance(outbounds, list):
+        return None
+    first_tag: str | None = None
+    for outbound in outbounds:
+        if not isinstance(outbound, Mapping):
+            continue
+        if str(outbound.get("protocol") or "").lower() != "freedom":
+            continue
+        tag = outbound.get("tag")
+        if not isinstance(tag, str) or not tag.strip():
+            continue
+        clean = tag.strip()
+        if clean == "direct":
+            return clean
+        if first_tag is None:
+            first_tag = clean
+    return first_tag
+
+
+def _inject_direct_routing_into_config(config: Any, target_entries: list[str]) -> bool:
+    if not isinstance(config, dict):
+        return False
+    direct_tag = _find_freedom_outbound_tag(config)
+    if not direct_tag:
+        return False
+    routing = config.get("routing")
+    if not isinstance(routing, dict):
+        return False
+    rules = routing.get("rules")
+    if not isinstance(rules, list):
+        return False
+
+    covered: set[str] = set()
+    existing_tagged_rule: dict[str, Any] | None = None
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        if rule.get("ruleTag") == _DIRECT_SUBSCRIPTION_RULE_TAG and isinstance(rule.get("domain"), list):
+            existing_tagged_rule = rule
+        if rule.get("outboundTag") == direct_tag and isinstance(rule.get("domain"), list):
+            if not (_RESTRICTIVE_ROUTING_KEYS & set(rule.keys())):
+                covered.update(str(item) for item in rule["domain"])
+                continue
+        # Stop scanning once a catch-all / balancer rule without a domain guard is reached.
+        if rule.get("balancerTag") or (
+            rule.get("outboundTag") not in (None, direct_tag)
+            and not any(k in rule for k in ("domain", "ip", "port", "protocol"))
+        ):
+            break
+
+    missing = [entry for entry in target_entries if entry not in covered]
+    if not missing:
+        return False
+
+    if existing_tagged_rule is not None and existing_tagged_rule.get("outboundTag") == direct_tag:
+        existing_tagged_rule["domain"].extend(missing)
+        return True
+
+    rules.insert(
+        0,
+        {
+            "type": "field",
+            "ruleTag": _DIRECT_SUBSCRIPTION_RULE_TAG,
+            "domain": list(target_entries),
+            "outboundTag": direct_tag,
+        },
+    )
+    return True
+
+
+def inject_subscription_direct_routing(
+    body: bytes,
+    *,
+    content_type: str = "",
+    domains: Iterable[str] | None = None,
+) -> bytes:
+    """Route our subscription mirror domains directly in Xray JSON payloads.
+
+    Prevents VPN clients (e.g. Happ/INCY) from sending subscription refresh
+    requests out through a foreign VPN exit node and back into Russia, where
+    some exits drop or block traffic to Russian VPS IPs.
+    """
+    if not body:
+        return body
+    ct = content_type.lower()
+    if "json" not in ct and body.lstrip()[:1] not in (b"[", b"{"):
+        return body
+
+    resolved = (
+        tuple(sorted({str(d).strip().lower().rstrip(".") for d in domains if str(d).strip()}))
+        if domains is not None
+        else _get_subscription_direct_domains()
+    )
+    if not resolved:
+        return body
+
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return body
+
+    target_entries = [f"domain:{host}" for host in resolved]
+    changed = False
+    if isinstance(parsed, list):
+        for item in parsed:
+            if _inject_direct_routing_into_config(item, target_entries):
+                changed = True
+    elif isinstance(parsed, dict):
+        changed = _inject_direct_routing_into_config(parsed, target_entries)
+
+    if not changed:
+        return body
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 async def _fetch_adapt_upstream(
@@ -214,6 +363,8 @@ async def fetch_adapt_mirror_payload(
 
             body = inject_adapt_devices_manager(body, adapt_uuid, devices)
         body = localize_subscription_payload(body)
+        if "text/html" not in content_type:
+            body = inject_subscription_direct_routing(body, content_type=content_type)
 
     out_headers: dict[str, str] = {}
     for h in _PASSTHROUGH_HEADERS:
