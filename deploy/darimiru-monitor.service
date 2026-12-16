@@ -1,0 +1,13 @@
+[Unit]
+Description=Darimiru standalone read-only production health monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/root
+StateDirectory=darimiru-monitor
+ExecStart=/root/telegram_bots/venv/bin/python /root/telegram_bots/darimiru_bot/scripts/darimiru_monitor.py --once --root /root/telegram_bots/darimiru_bot --state-file /var/lib/darimiru-monitor/state.json
+TimeoutStartSec=90
+NoNewPrivileges=true

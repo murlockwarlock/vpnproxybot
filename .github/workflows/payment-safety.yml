@@ -64,4 +64,4 @@ jobs:
 
       - name: Run ops autonomy & alert routing E2E suite
         run: |
-          pytest -v tests/test_ops_autonomy_e2e.py
+          pytest -v tests/test_ops_autonomy_e2e.py tests/test_darimiru_monitor_e2e.py
