@@ -1072,20 +1072,114 @@ def _web_order_current_adapt_plan_uuid(order: WebOrder, tariffs_by_key: dict[str
     return ""
 
 
+def _is_paid_catalog_adapt_plan(tariff_or_meta: dict | None) -> bool:
+    """Return True when the tariff/metadata represents a paid Adapt plan (`price_rub > 0`)."""
+    if not isinstance(tariff_or_meta, dict):
+        return False
+    try:
+        return int(tariff_or_meta.get("price_rub") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _effective_adapt_purchase_action(
     action: str,
     old_tariff: dict | None,
     new_plan_uuid: str,
     old_plan_uuid: str = "",
+    *,
+    is_explicit_demo: bool = False,
+    new_tariff: dict | None = None,
 ) -> str:
-    """A trial is shown as renewal in UI, but Adapt must execute it via upgrade."""
+    """A trial is shown as renewal in UI, but Adapt executes plan changes via upgrade.
+
+    When a paid catalog tariff (e.g. `basic_7`, `price_rub > 0`) shares the same
+    Adapt `plan_uuid` as `ADAPT_DEMO_PLAN_UUID`, an already-paid subscription is
+    not a trial, and converting a demo onto that paid plan executes as `renew`
+    because Adapt cannot upgrade a subscription onto its current `plan_uuid`.
+    """
     actual_old_plan = old_plan_uuid or str((old_tariff or {}).get("adapt_plan_uuid") or "").strip()
-    is_trial = bool(actual_old_plan and actual_old_plan == settings.adapt_demo_plan_uuid)
+    target_plan = str(new_plan_uuid or "").strip()
+    old_is_paid_catalog = _is_paid_catalog_adapt_plan(old_tariff)
+    is_trial = bool(
+        is_explicit_demo
+        or (
+            actual_old_plan
+            and actual_old_plan == settings.adapt_demo_plan_uuid
+            and not old_is_paid_catalog
+        )
+    )
     if not is_trial:
         return action
-    if not actual_old_plan or actual_old_plan == str(new_plan_uuid or "").strip():
+    if not actual_old_plan or actual_old_plan == target_plan:
+        if actual_old_plan and actual_old_plan == target_plan and _is_paid_catalog_adapt_plan(new_tariff):
+            return "renew"
         raise ValueError("Для продления тестовой подписки выберите платный тариф")
     return "upgrade"
+
+
+async def _find_sole_unconverted_demo_target(
+    session,
+    profile_token: str,
+) -> dict[str, Any] | None:
+    """Return the sole unconverted Adapt demo target for `profile_token`, if and only if
+    the customer has never had any paid subscription (active or expired) and currently
+    holds exactly one unconverted demo subscription.
+    """
+    if not profile_token:
+        return None
+    profile_orders = (
+        await session.execute(
+            select(WebOrder)
+            .where(WebOrder.profile_token == profile_token)
+            .where(WebOrder.status.in_(("delivered", "demo")))
+            .order_by(WebOrder.id.desc())
+        )
+    ).scalars().all()
+    profile_tg_items = (
+        await session.execute(
+            select(WebTelegramItem)
+            .where(WebTelegramItem.profile_token == profile_token)
+            .where(WebTelegramItem.item_type == "vpn")
+            .order_by(WebTelegramItem.id.desc())
+        )
+    ).scalars().all()
+
+    subs_by_uuid: dict[str, dict[str, Any]] = {}
+    for o in profile_orders:
+        adapt_uuid = _extract_adapt_uuid_from_web_order(o)
+        key = adapt_uuid or f"order_{o.id}"
+        if key not in subs_by_uuid:
+            is_demo = bool(o.status == "demo" or o.tariff_key == "demo")
+            subs_by_uuid[key] = {
+                "is_demo": is_demo,
+                "adapt_uuid": adapt_uuid,
+                "order": o,
+                "tg_item": None,
+                "plan_uuid": _web_order_current_adapt_plan_uuid(o) if adapt_uuid else "",
+                "expires_at": o.access_expires_at,
+            }
+    for item in profile_tg_items:
+        adapt_uuid = _extract_adapt_uuid(item.key_value, item.external_id)
+        key = adapt_uuid or f"tg_{item.id}"
+        if key not in subs_by_uuid:
+            item_plan_uuid = str(item.adapt_plan_uuid or "").strip()
+            is_demo = bool(item_plan_uuid and item_plan_uuid == settings.adapt_demo_plan_uuid)
+            subs_by_uuid[key] = {
+                "is_demo": is_demo,
+                "adapt_uuid": adapt_uuid,
+                "order": None,
+                "tg_item": item,
+                "plan_uuid": item_plan_uuid,
+                "expires_at": item.expires_at,
+            }
+
+    if len(subs_by_uuid) != 1:
+        return None
+    single = next(iter(subs_by_uuid.values()))
+    if not single["is_demo"] or not single["adapt_uuid"]:
+        return None
+    return single
 
 
 def _next_charge_datetime(now: datetime | None = None) -> datetime:
@@ -1130,8 +1224,13 @@ def _serialize_orders(
         current_meta = _web_order_adapt_metadata(o, tariffs_by_key)
         current_uuid = _web_order_current_adapt_plan_uuid(o, tariffs_by_key)
         is_demo = bool(
-            (o.status == "demo" or o.tariff_key == "demo")
-            or (current_uuid and current_uuid == settings.adapt_demo_plan_uuid)
+            o.status == "demo"
+            or o.tariff_key == "demo"
+            or (
+                current_uuid
+                and current_uuid == settings.adapt_demo_plan_uuid
+                and not _is_paid_catalog_adapt_plan(current_meta)
+            )
         )
         provider = _get_order_provider(o)
         serialized.append(
@@ -3055,9 +3154,14 @@ async def _quote_adapt_purchase(
     if not target_uuid or not has_adapt_plan_metadata(target_meta):
         raise ValueError("Выбранный тариф недоступен для этой операции. Обратитесь в поддержку.")
     full_price = int(tariff["price_rub"])
-    if full_price <= 0 or target_uuid == settings.adapt_demo_plan_uuid:
+    if full_price <= 0 or (
+        target_uuid == settings.adapt_demo_plan_uuid
+        and not _is_paid_catalog_adapt_plan(target_meta)
+    ):
         raise ValueError("Выбранный тариф недоступен для этой операции. Обратитесь в поддержку.")
     if is_trial:
+        if current_plan_uuid and current_plan_uuid == target_uuid:
+            return "renew", full_price
         return "upgrade", full_price
     if current_plan_uuid == target_uuid:
         return "renew", full_price
@@ -3284,70 +3388,17 @@ async def handle_create_order(request: web.Request) -> web.Response:
         target_telegram_item = None
         target_snapshot_plan_uuid = None
         target_snapshot_expires_at = None
-        if profile_token:
-            profile_orders = (
-                await session.execute(
-                    select(WebOrder)
-                    .where(WebOrder.profile_token == profile_token)
-                    .where(WebOrder.status.in_(("delivered", "demo")))
-                    .order_by(WebOrder.id.desc())
-                )
-            ).scalars().all()
-
-            profile_tg_items = (
-                await session.execute(
-                    select(WebTelegramItem)
-                    .where(WebTelegramItem.profile_token == profile_token)
-                    .where(WebTelegramItem.item_type == "vpn")
-                    .order_by(WebTelegramItem.id.desc())
-                )
-            ).scalars().all()
-
-            now = datetime.utcnow()
-
-            subs_by_uuid: dict[str, dict] = {}
-            for o in profile_orders:
-                u = _extract_adapt_uuid_from_web_order(o) or f"order_{o.id}"
-                if u not in subs_by_uuid:
-                    is_demo = bool(o.status == "demo" or o.tariff_key == "demo")
-                    is_active = bool(
-                        o.status == "delivered"
-                        and not is_demo
-                        and o.access_expires_at
-                        and o.access_expires_at > now
-                    )
-                    subs_by_uuid[u] = {
-                        "is_demo": is_demo,
-                        "is_active_paid": is_active,
-                        "order": o,
-                        "tg_item": None,
-                    }
-            for item in profile_tg_items:
-                u = _extract_adapt_uuid(item.key_value, item.external_id) or f"tg_{item.id}"
-                if u not in subs_by_uuid:
-                    is_demo = bool(str(item.adapt_plan_uuid or "").strip() == settings.adapt_demo_plan_uuid)
-                    is_active = bool(
-                        item.status == "active"
-                        and not is_demo
-                        and (not item.expires_at or item.expires_at > now)
-                    )
-                    subs_by_uuid[u] = {
-                        "is_demo": is_demo,
-                        "is_active_paid": is_active,
-                        "order": None,
-                        "tg_item": item,
-                    }
-
-            has_active_paid = any(info["is_active_paid"] for info in subs_by_uuid.values())
-            distinct_subs = list(subs_by_uuid.values())
-
-            if purchase_action == "new" and not has_active_paid and len(distinct_subs) > 0:
-                if len(distinct_subs) == 1 and distinct_subs[0]["is_demo"]:
-                    single = distinct_subs[0]
-                    if single["order"]:
-                        target_order_id = f"order:{single['order'].id}"
-                    else:
-                        target_order_id = f"tgitem:{single['tg_item'].id}"
+        if profile_token and purchase_action == "new":
+            sole_demo = await _find_sole_unconverted_demo_target(session, profile_token)
+            if sole_demo is not None:
+                if sole_demo["order"] is not None:
+                    target_order_id = f"order:{sole_demo['order'].id}"
+                else:
+                    target_order_id = f"tgitem:{sole_demo['tg_item'].id}"
+                selected_plan_uuid = str(tariff.get("adapt_plan_uuid") or "").strip()
+                if selected_plan_uuid and selected_plan_uuid == sole_demo["plan_uuid"]:
+                    purchase_action = "renew"
+                else:
                     purchase_action = "upgrade"
 
         if purchase_action != "new":
@@ -3530,16 +3581,6 @@ async def handle_create_order(request: web.Request) -> web.Response:
                 has_canonical_snapshot = bool(
                     target_order and str(getattr(target_order, "target_snapshot_plan_uuid", None) or "").strip()
                 )
-                is_demo = bool(
-                    old_plan_uuid == settings.adapt_demo_plan_uuid
-                    or (
-                        target_order
-                        and (
-                            target_order.status == "demo"
-                            or target_order.tariff_key == "demo"
-                        )
-                    )
-                )
                 old_plan_meta = get_adapt_plan_metadata_by_uuid(old_plan_uuid)
                 if not old_plan_meta and not has_canonical_snapshot:
                     old_plan_meta = get_adapt_plan_metadata_by_key(
@@ -3554,6 +3595,23 @@ async def handle_create_order(request: web.Request) -> web.Response:
                         ),
                         None,
                     )
+                is_explicit_demo_order = bool(
+                    target_order
+                    and (target_order.status == "demo" or target_order.tariff_key == "demo")
+                )
+                is_explicit_paid_order = bool(
+                    target_order
+                    and target_order.status == "delivered"
+                    and target_order.tariff_key != "demo"
+                )
+                is_demo = bool(
+                    is_explicit_demo_order
+                    or (
+                        not is_explicit_paid_order
+                        and old_plan_uuid == settings.adapt_demo_plan_uuid
+                        and not _is_paid_catalog_adapt_plan(old_plan_meta)
+                    )
+                )
 
                 try:
                     purchase_action, original_amount_rub = await _quote_adapt_purchase(
@@ -5243,65 +5301,31 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
     primary = None
     target_telegram_item = None
 
-    # If the user only has a demo/trial order and makes their first paid purchase,
-    # upgrade that demo key rather than issuing an extra key.
-    # If they already have active paid orders and chose to buy a new one, issue a separate key.
+    # If the user has never had a paid subscription and only holds a single
+    # unconverted demo/trial key, convert that key rather than issuing an extra one.
+    # Returning customers with any historical paid subscription (active or expired)
+    # keep explicit `new` purchases as fresh keys.
     if action == "new" and not order.target_order_id and order.profile_token:
-        existing_demo_order = await session.scalar(
-            select(WebOrder)
-            .where(WebOrder.profile_token == order.profile_token)
-            .where(or_(WebOrder.status == "demo", WebOrder.tariff_key == "demo"))
-            .order_by(WebOrder.id.desc())
-            .limit(1)
-        )
-        existing_demo_tg_item = await session.scalar(
-            select(WebTelegramItem)
-            .where(WebTelegramItem.profile_token == order.profile_token)
-            .where(WebTelegramItem.item_type == "vpn")
-            .where(WebTelegramItem.adapt_plan_uuid == settings.adapt_demo_plan_uuid)
-            .order_by(WebTelegramItem.id.desc())
-            .limit(1)
-        )
-        existing_paid_order = await session.scalar(
-            select(WebOrder)
-            .where(WebOrder.profile_token == order.profile_token)
-            .where(WebOrder.status == "delivered")
-            .where(WebOrder.tariff_key != "demo")
-            .where(
-                or_(
-                    WebOrder.access_expires_at == None,
-                    WebOrder.access_expires_at > datetime.utcnow(),
-                )
+        sole_demo = await _find_sole_unconverted_demo_target(session, order.profile_token)
+        if sole_demo is not None:
+            existing_adapt_uuid = sole_demo["adapt_uuid"]
+            demo_plan_uuid = sole_demo["plan_uuid"]
+            order_tariff = (
+                get_store_tariffs_by_key().get(order.tariff_key)
+                or get_adapt_plan_metadata_by_uuid(adapt_plan_uuid)
             )
-            .order_by(WebOrder.id.desc())
-            .limit(1)
-        )
-        existing_paid_tg_item = await session.scalar(
-            select(WebTelegramItem)
-            .where(WebTelegramItem.profile_token == order.profile_token)
-            .where(WebTelegramItem.item_type == "vpn")
-            .where(WebTelegramItem.status == "active")
-            .where(WebTelegramItem.adapt_plan_uuid != settings.adapt_demo_plan_uuid)
-            .where(
-                or_(
-                    WebTelegramItem.expires_at == None,
-                    WebTelegramItem.expires_at > datetime.utcnow(),
-                )
-            )
-            .order_by(WebTelegramItem.id.desc())
-            .limit(1)
-        )
-        if (existing_demo_order or existing_demo_tg_item) and not (existing_paid_order or existing_paid_tg_item):
-            existing_adapt_uuid = (
-                _extract_adapt_uuid_from_web_order(existing_demo_order)
-                if existing_demo_order
-                else _extract_adapt_uuid(existing_demo_tg_item.key_value, existing_demo_tg_item.external_id)
-            )
-            if existing_adapt_uuid:
+            if adapt_plan_uuid != demo_plan_uuid:
                 order.target_order_id = f"uuid:{existing_adapt_uuid}"
-                order.target_snapshot_plan_uuid = settings.adapt_demo_plan_uuid
+                order.target_snapshot_plan_uuid = demo_plan_uuid
+                order.target_snapshot_expires_at = sole_demo["expires_at"]
                 action = "upgrade"
                 order.purchase_action = "upgrade"
+            elif _is_paid_catalog_adapt_plan(order_tariff):
+                order.target_order_id = f"uuid:{existing_adapt_uuid}"
+                order.target_snapshot_plan_uuid = demo_plan_uuid
+                order.target_snapshot_expires_at = sole_demo["expires_at"]
+                action = "renew"
+                order.purchase_action = "renew"
 
     if action in {"renew", "upgrade"} and not order.target_order_id:
         issue = build_internal_access_error(
@@ -5336,6 +5360,20 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
             or _extract_adapt_uuid(order.target_order_id)
         ):
             adapt_uuid = _extract_adapt_uuid(order.target_order_id)
+            if adapt_uuid:
+                primary_query = (
+                    select(WebOrder)
+                    .where(WebOrder.status.in_(("delivered", "demo")))
+                    .where(
+                        or_(
+                            WebOrder.subscription_url.contains(adapt_uuid),
+                            WebOrder.marzban_username == f"adapt_{adapt_uuid}",
+                        )
+                    )
+                )
+                if order.profile_token:
+                    primary_query = primary_query.where(WebOrder.profile_token == order.profile_token)
+                primary = await session.scalar(primary_query.order_by(WebOrder.id.desc()).limit(1))
         else:
             primary = await session.scalar(
                 select(WebOrder)
@@ -5391,8 +5429,21 @@ async def _fulfill_adapt_order(session, order: WebOrder, adapt_plan_uuid: str) -
         old_tariff = get_adapt_plan_metadata_by_uuid(order.target_snapshot_plan_uuid)
         if not order.target_snapshot_plan_uuid and primary:
             old_tariff = get_adapt_plan_metadata_by_key(primary.tariff_key)
+        new_tariff = (
+            get_store_tariffs_by_key().get(order.tariff_key)
+            or get_adapt_plan_metadata_by_uuid(adapt_plan_uuid)
+        )
+        is_explicit_demo_target = bool(
+            primary and (primary.status == "demo" or primary.tariff_key == "demo")
+        )
         try:
-            action = _effective_adapt_purchase_action(action, old_tariff, adapt_plan_uuid)
+            action = _effective_adapt_purchase_action(
+                action,
+                old_tariff,
+                adapt_plan_uuid,
+                is_explicit_demo=is_explicit_demo_target,
+                new_tariff=new_tariff,
+            )
             order.purchase_action = action
         except ValueError as exc:
             issue = build_internal_access_error(
@@ -7142,9 +7193,17 @@ async def handle_quick_renew_lookup(request: web.Request) -> web.Response:
             ),
             None,
         )
+    is_explicit_paid_local = bool(
+        local_order and local_order.status == "delivered" and local_order.tariff_key != "demo"
+    )
     is_trial = bool(
         is_explicit_demo
-        or (current_plan_uuid and current_plan_uuid == settings.adapt_demo_plan_uuid)
+        or (
+            not is_explicit_paid_local
+            and current_plan_uuid
+            and current_plan_uuid == settings.adapt_demo_plan_uuid
+            and not _is_paid_catalog_adapt_plan(current_tariff)
+        )
     )
 
     from bot.services.subscription_semantics import has_adapt_plan_metadata
@@ -7165,8 +7224,8 @@ async def handle_quick_renew_lookup(request: web.Request) -> web.Response:
                 continue
             if int(t.get("price_rub") or 0) <= 0:
                 continue
-            if plan_uuid == settings.adapt_demo_plan_uuid:
-                continue  # do not offer demo plan as purchase options
+            if plan_uuid == settings.adapt_demo_plan_uuid and not _is_paid_catalog_adapt_plan(t):
+                continue  # do not offer free/trial-only demo plan as purchase option
 
             try:
                 action, price = await _quote_adapt_purchase(
