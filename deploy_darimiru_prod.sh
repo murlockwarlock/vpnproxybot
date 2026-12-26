@@ -120,6 +120,8 @@ LOCAL_ARCHIVE=""
 LOCAL_TOOLS=""
 REMOTE_ARCHIVE=""
 REMOTE_TOOLS=""
+CONTROL_DIR=""
+CONTROL_PATH=""
 
 shell_quote() {
     if [[ "$1" == *"'"* || "$1" == *$'\n'* ]]; then
@@ -137,6 +139,10 @@ cleanup() {
     if [[ -n "$REMOTE_ARCHIVE" ]]; then
         "${SSH_CMD[@]}" "$TARGET" "rm -f -- $(shell_quote "$REMOTE_ARCHIVE")" >/dev/null 2>&1 || true
     fi
+    if [[ -n "$CONTROL_PATH" ]]; then
+        ssh "${SSH_OPTIONS[@]}" -o ControlPath="$CONTROL_PATH" -O exit "$TARGET" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$CONTROL_DIR" ]]; then rm -rf -- "$CONTROL_DIR"; fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -146,6 +152,12 @@ LOCAL_ARCHIVE="$(mktemp "${TMPDIR:-/tmp}/darimiru-deploy.XXXXXX.tar.gz")"
 LOCAL_TOOLS="$(mktemp "${TMPDIR:-/tmp}/darimiru-tools.XXXXXX.tar.gz")"
 git archive --format=tar.gz --output="$LOCAL_ARCHIVE" "$DEPLOY_SHA"
 git archive --format=tar.gz --output="$LOCAL_TOOLS" "$HEAD_SHA" scripts/darimiru_deploy_runner.py scripts/darimiru_deploy_safety.py scripts/smoke_darimiru_financial.py
+CONTROL_DIR="$(mktemp -d /tmp/darimiru-ssh.XXXXXX)"
+chmod 700 "$CONTROL_DIR"
+CONTROL_PATH="$CONTROL_DIR/c"
+"${SSH_CMD[@]}" -o ControlMaster=yes -o ControlPath="$CONTROL_PATH" -o ControlPersist=120 "$TARGET" true </dev/null >/dev/null
+SSH_CMD=(ssh "${SSH_OPTIONS[@]}" -o ControlMaster=no -o ControlPath="$CONTROL_PATH")
+SCP_CMD=(scp "${SSH_OPTIONS[@]}" -o ControlMaster=no -o ControlPath="$CONTROL_PATH")
 REMOTE_ARCHIVE="$("${SSH_CMD[@]}" "$TARGET" "mktemp /tmp/darimiru-deploy.XXXXXX.tar.gz")"
 REMOTE_TOOLS="$("${SSH_CMD[@]}" "$TARGET" "mktemp -d /tmp/darimiru-tools.XXXXXX")"
 [[ "$REMOTE_ARCHIVE" =~ ^/tmp/darimiru-deploy\.[A-Za-z0-9]+\.tar\.gz$ ]] || { echo "Invalid remote archive path" >&2; exit 1; }
