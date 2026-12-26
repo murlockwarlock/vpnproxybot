@@ -592,8 +592,13 @@ def test_cli_subprocess_isolated_from_repo(tmp_path):
 def test_https_connect_proxy_auth_header_and_recipient_fallback():
     from scripts import darimiru_monitor as mon
 
-    # 1) Fallback excludes blocked ID and merges ADMIN/OWNER/SUPPORT when TECH_ALERT_IDS unset.
-    assert mon.resolve_recipients({"ADMIN_IDS": "2,1,979514796", "OWNER_IDS": "3", "SUPPORT_AGENT_IDS": "4"}) == [1, 2, 3, 4]
+    # 1) Fallback excludes blocked ID, support-only agents, and SUPPORT_ONLY_NOTIFICATION_IDS.
+    assert mon.resolve_recipients({
+        "ADMIN_IDS": "2,1,5,979514796",
+        "OWNER_IDS": "3",
+        "SUPPORT_AGENT_IDS": "4,5",
+        "SUPPORT_ONLY_NOTIFICATION_IDS": "5",
+    }) == [1, 2, 3]
     assert mon.resolve_recipients({"ADMIN_IDS": "1,2", "TECH_ALERT_IDS": "9,979514796"}) == [9]
 
     # 2) Verify real HTTPS CONNECT request carries Basic Proxy-Authorization header.

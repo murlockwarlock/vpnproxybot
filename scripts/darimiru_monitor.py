@@ -169,10 +169,10 @@ def resolve_recipients(env: dict[str, str]) -> list[int]:
     tech = _parse_id_list(env.get("TECH_ALERT_IDS", ""))
     if tech:
         return sorted(tech)
+    excluded = set(_parse_id_list(env.get("SUPPORT_ONLY_NOTIFICATION_IDS", "")))
     admin = set(_parse_id_list(env.get("ADMIN_IDS", "")))
     owner = set(_parse_id_list(env.get("OWNER_IDS", env.get("ADMIN_IDS", ""))))
-    support = set(_parse_id_list(env.get("SUPPORT_AGENT_IDS", env.get("ADMIN_IDS", ""))))
-    return sorted(admin | owner | support)
+    return sorted((admin | owner) - excluded)
 
 
 def resolve_db_paths(root: Path, env: dict[str, str]) -> tuple[Path, Path]:

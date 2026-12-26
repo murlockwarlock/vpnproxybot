@@ -798,7 +798,7 @@ async def feedback_receive(message: Message, state: FSMContext) -> None:
 
 
 async def _get_feedback_admin_ids() -> set[int]:
-    admin_ids_to_notify = set(settings.notification_recipient_ids)
+    admin_ids_to_notify = set(settings.support_recipient_ids) | set(settings.notification_recipient_ids)
     try:
         async with async_session() as db_sess:
             db_adm_res = await db_sess.execute(select(User.telegram_id).where(User.is_admin == True))

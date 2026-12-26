@@ -18,11 +18,21 @@ _RETRY_DELAYS_MINUTES = (1, 5, 20, 60, 240, 720)
 
 
 def all_staff_recipient_ids() -> set[int]:
-    """Owners, administrators and support receive operational payment events."""
+    """Owners and operational administrators receive payment/delivery events.
+
+    Support-only specialists (`SUPPORT_ONLY_NOTIFICATION_IDS`) and accounts only
+    in `SUPPORT_AGENT_IDS` receive customer support tickets instead.
+    """
+    excluded = set(settings.support_only_notification_ids)
+    try:
+        from bot.config import settings as bot_settings
+        excluded.update(bot_settings.support_only_notification_ids)
+    except Exception:
+        pass
     return {
         int(item)
-        for item in (*settings.admin_ids, *settings.owner_ids, *settings.support_agent_ids)
-        if item
+        for item in (*settings.admin_ids, *settings.owner_ids)
+        if item and int(item) not in excluded
     }
 
 

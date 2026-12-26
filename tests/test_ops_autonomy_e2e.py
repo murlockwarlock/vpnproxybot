@@ -92,6 +92,7 @@ class _FakeTelegramServer:
 
         app = web.Application()
         app.router.add_post("/bot{token}/sendMessage", handle_send_message)
+        app.router.add_post("/bot{token}/sendDocument", handle_send_message)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         port = _free_port()
@@ -152,10 +153,12 @@ async def test_webstore_error_middleware_real_http_routing_redaction_and_dedupe(
     monkeypatch.setattr(ws_settings, "admin_ids", [1001, 1002])
     monkeypatch.setattr(ws_settings, "owner_ids", [1001])
     monkeypatch.setattr(ws_settings, "support_agent_ids", [1003])
+    monkeypatch.setattr(ws_settings, "support_only_notification_ids", [])
     monkeypatch.setattr(ws_settings, "tech_alert_ids", [1001])
     monkeypatch.setattr(bot_settings, "admin_ids", [])
     monkeypatch.setattr(bot_settings, "owner_ids", [])
     monkeypatch.setattr(bot_settings, "support_agent_ids", [])
+    monkeypatch.setattr(bot_settings, "support_only_notification_ids", [])
     monkeypatch.setattr(bot_settings, "tech_alert_ids", [])
 
     secret_uuid = "be86d89b-cf16-4a01-8491-b227a3ebd967"
@@ -220,13 +223,13 @@ async def test_webstore_error_middleware_real_http_routing_redaction_and_dedupe(
             assert len(tg.messages) == 2
             assert "(+4 аналогичных пропущено)" in str(tg.messages[1]["text"])
 
-            # Empty TECH_ALERT_IDS falls back to all notification_recipient_ids.
+            # Empty TECH_ALERT_IDS falls back to ops notification_recipient_ids (excluding support-only 1003).
             monkeypatch.setattr(ws_settings, "tech_alert_ids", [])
             deduper.clear()
             tg.messages.clear()
             async with http.post(f"http://127.0.0.1:{port}/api/store/orders/ord100/boom") as resp:
                 assert resp.status == 500
-            assert sorted(int(m["chat_id"]) for m in tg.messages) == [1001, 1002, 1003]
+            assert sorted(int(m["chat_id"]) for m in tg.messages) == [1001, 1002]
     finally:
         await runner.cleanup()
         await tg.stop()
@@ -288,6 +291,7 @@ async def test_bot_notify_admins_issue_real_aiogram_channels_and_redaction(monke
     monkeypatch.setattr(bot_settings, "admin_ids", [10, 20])
     monkeypatch.setattr(bot_settings, "owner_ids", [10])
     monkeypatch.setattr(bot_settings, "support_agent_ids", [30])
+    monkeypatch.setattr(bot_settings, "support_only_notification_ids", [])
     monkeypatch.setattr(bot_settings, "tech_alert_ids", [10])
 
     try:
@@ -332,7 +336,7 @@ async def test_bot_notify_admins_issue_real_aiogram_channels_and_redaction(monke
             deduplicator=deduper,
         )
         assert sent_ops is True
-        assert sorted(int(m["chat_id"]) for m in tg.messages) == [10, 20, 30]
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [10, 20]
         ops_text = str(tg.messages[0]["text"])
         assert "buyer@example.com" in ops_text
         assert "secretpw" not in ops_text
@@ -1189,3 +1193,152 @@ async def test_scheduler_alert_channels_and_outbox_job_registered(monkeypatch):
     assert job_args[0] is scheduler.process_adapt_web_event_outbox
     assert job_args[1] == "interval"
     assert job_kwargs["seconds"] == 30
+
+
+@pytest.mark.asyncio
+async def test_support_only_specialist_receives_only_tickets_and_feedback_e2e(tmp_path, monkeypatch):
+    """Support-only admins (in ADMIN_IDS + SUPPORT_ONLY_NOTIFICATION_IDS) and pure
+    SUPPORT_AGENT_IDS accounts receive ONLY user support tickets & feedback, never
+    payments, low balances, daily backups, or technical alerts, while keeping `/admin`
+    access when listed in ADMIN_IDS.
+    """
+    from bot.config import settings as bot_settings
+    from bot.handlers import start as start_handler
+    from bot.models import Base as BotBase
+    from bot.services import backup_service, notifications
+    from bot.services.alert_routing import AlertDeduplicator
+    from webstore import alerts as ws_alerts
+    from webstore import database as ws_db
+    from webstore import notification_outbox as ws_outbox
+    from webstore import routes as ws_routes
+    from webstore.config import settings as ws_settings
+    from webstore.models import Base as WsBase, SupportTicket, WebOrder
+
+    ivan, denis, arisha, pure_support = 1001, 1002, 1003, 1004
+    tg = _FakeTelegramServer()
+    base_url = await tg.start()
+    bot = tg.make_aiogram_bot()
+
+    bot_db_path = tmp_path / "darimiru_bot.db"
+    bot_engine, bot_factory = await _make_wal_session_factory(bot_db_path, BotBase)
+    ws_engine, ws_factory = await _make_wal_session_factory(tmp_path / "webstore.db", WsBase)
+
+    monkeypatch.setenv("TELEGRAM_API_BASE_URL", base_url)
+    monkeypatch.setattr(bot_settings, "admin_ids", [ivan, denis, arisha])
+    monkeypatch.setattr(bot_settings, "owner_ids", [ivan, denis, arisha])
+    monkeypatch.setattr(bot_settings, "support_agent_ids", [ivan, denis, arisha, pure_support])
+    monkeypatch.setattr(bot_settings, "support_only_notification_ids", [arisha])
+    monkeypatch.setattr(bot_settings, "tech_alert_ids", [ivan])
+    monkeypatch.setattr(bot_settings, "database_url", f"sqlite+aiosqlite:///{bot_db_path}")
+    monkeypatch.setattr(bot_settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.setattr(bot_settings, "backup_extra_sqlite_dbs", "")
+
+    monkeypatch.setattr(ws_settings, "admin_bot_token", "999888:REAL_TEST_TOKEN_ABCDEFGHIJKLMNOP")
+    monkeypatch.setattr(ws_settings, "telegram_proxy", "")
+    monkeypatch.setattr(ws_settings, "admin_ids", [ivan, denis, arisha])
+    monkeypatch.setattr(ws_settings, "owner_ids", [ivan, denis, arisha])
+    monkeypatch.setattr(ws_settings, "support_agent_ids", [ivan, denis, arisha, pure_support])
+    monkeypatch.setattr(ws_settings, "support_only_notification_ids", [arisha])
+    monkeypatch.setattr(ws_settings, "tech_alert_ids", [ivan])
+
+    monkeypatch.setattr("bot.database.async_session", bot_factory)
+    monkeypatch.setattr(start_handler, "async_session", bot_factory)
+    monkeypatch.setattr(ws_db, "async_session", ws_factory)
+    monkeypatch.setattr(ws_outbox, "async_session", ws_factory)
+    monkeypatch.setattr(ws_routes, "async_session", ws_factory)
+
+    # Arisha keeps admin panel/profile lookup access; pure_support does not.
+    assert bot_settings.is_admin(arisha) is True
+    assert bot_settings.is_admin(pure_support) is False
+
+    deduper = AlertDeduplicator(default_cooldown_seconds=600.0, clock=lambda: 100.0)
+
+    try:
+        # 1) Bot payment -> [ivan, denis] only.
+        tg.messages.clear()
+        await notifications.notify_admins_payment(
+            bot,
+            telegram_id=55555,
+            full_name="Клиент",
+            username="buyer",
+            amount_rub=125.0,
+            tariff_label="Базовый 30 дн",
+            method="YooKassa",
+            platform="ios",
+        )
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [ivan, denis]
+
+        # 2) Bot low-balance / ops issue + notify_staff_text -> [ivan, denis] only.
+        tg.messages.clear()
+        await notifications.notify_admins_issue(
+            bot,
+            title="Низкий баланс Adapt",
+            details=["Текущий баланс: 1.00 USD"],
+            channel="ops",
+            deduplicator=deduper,
+        )
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [ivan, denis]
+
+        tg.messages.clear()
+        await notifications.notify_staff_text(bot, "Операционное сообщение")
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [ivan, denis]
+
+        # 3) Bot tech alert & webstore error alert -> [ivan] only (and [ivan, denis] when TECH_ALERT_IDS empty).
+        tg.messages.clear()
+        await notifications.notify_admins_issue(
+            bot,
+            title="Ошибка API",
+            details=["timeout"],
+            channel="tech",
+            deduplicator=deduper,
+        )
+        assert [int(m["chat_id"]) for m in tg.messages] == [ivan]
+
+        tg.messages.clear()
+        await ws_alerts.notify_webstore_error("500 boom", dedupe_key="t1", deduplicator=deduper)
+        assert [int(m["chat_id"]) for m in tg.messages] == [ivan]
+
+        # 4) Daily DB backup -> real .gz archive uploaded via sendDocument to [ivan, denis] ONLY.
+        tg.messages.clear()
+        await backup_service.create_and_send_backup(bot)
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [ivan, denis]
+
+        # 5) Webstore payment & delivery notifications -> [ivan, denis] ONLY.
+        tg.messages.clear()
+        order = WebOrder(
+            order_id="ord_routing_1",
+            profile_token="prof_r1",
+            tariff_key="basic_30",
+            tariff_label="Базовый • 30 дн",
+            days=30,
+            amount_rub=125,
+            original_amount_rub=125,
+            contact="buyer@example.com",
+            status="paid",
+        )
+        await ws_routes._notify_admins_webstore(order, "paid", user_info={})
+        assert await ws_outbox.process_notification_outbox() == 2
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [ivan, denis]
+
+        # 6) Webstore support ticket & new message -> ALL including arisha & pure_support.
+        ticket = SupportTicket(
+            token="tick_1234567890abcdef",
+            client_contact="help@example.com",
+            client_messenger="telegram",
+        )
+        tg.messages.clear()
+        await ws_routes._notify_support_agents(ticket, "Не работает VPN")
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [ivan, denis, arisha, pure_support]
+
+        tg.messages.clear()
+        await ws_routes._notify_support_agents_message(ticket, "Приложил скрин")
+        assert sorted(int(m["chat_id"]) for m in tg.messages) == [ivan, denis, arisha, pure_support]
+
+        # 7) Bot user feedback -> ALL including arisha & pure_support.
+        feedback_recipients = await start_handler._get_feedback_admin_ids()
+        assert sorted(feedback_recipients) == [ivan, denis, arisha, pure_support]
+    finally:
+        await bot.session.close()
+        await tg.stop()
+        await bot_engine.dispose()
+        await ws_engine.dispose()

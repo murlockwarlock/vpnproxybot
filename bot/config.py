@@ -106,6 +106,9 @@ class Settings:
     support_agent_ids: list[int] = field(
         default_factory=lambda: _env_admin_ids("SUPPORT_AGENT_IDS", os.getenv("ADMIN_IDS", ""))
     )
+    support_only_notification_ids: list[int] = field(
+        default_factory=lambda: _env_admin_ids("SUPPORT_ONLY_NOTIFICATION_IDS")
+    )
     tech_alert_ids: list[int] = field(default_factory=lambda: _env_admin_ids("TECH_ALERT_IDS"))
     support_username: str = field(default_factory=_default_support_username)
 
@@ -375,7 +378,27 @@ class Settings:
 
     @property
     def notification_recipient_ids(self) -> list[int]:
-        return sorted(set(self.admin_ids) | set(self.owner_ids) | set(self.support_agent_ids))
+        """Operational/business recipients (payments, deliveries, low balance, reports).
+
+        Excludes support-only specialists (`SUPPORT_ONLY_NOTIFICATION_IDS`) and
+        accounts that appear only in `SUPPORT_AGENT_IDS`.
+        """
+        excluded = set(self.support_only_notification_ids)
+        return sorted((set(self.admin_ids) | set(self.owner_ids)) - excluded)
+
+    @property
+    def backup_recipient_ids(self) -> list[int]:
+        """Administrators receiving scheduled database backups."""
+        excluded = set(self.support_only_notification_ids)
+        return sorted(set(self.admin_ids) - excluded)
+
+    @property
+    def support_recipient_ids(self) -> list[int]:
+        """Recipients for customer support inquiries and feedback tickets."""
+        ids = set(self.support_agent_ids) | set(self.support_only_notification_ids)
+        if ids:
+            return sorted(ids)
+        return sorted(set(self.admin_ids) | set(self.owner_ids))
 
     @property
     def tech_alert_recipient_ids(self) -> list[int]:

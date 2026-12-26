@@ -106,8 +106,9 @@ def _cleanup_old_backups(backup_dir: Path, retention_days: int) -> list[Path]:
 
 async def create_and_send_backup(bot: Bot) -> None:
     """Create compressed SQLite backups, prune old backups, and send them to admins."""
-    if not settings.admin_ids:
-        logger.info("Skipping backup delivery: ADMIN_IDS is empty.")
+    recipients = settings.backup_recipient_ids
+    if not recipients:
+        logger.info("Skipping backup delivery: no backup recipients configured.")
         return
 
     primary_db = _sqlite_db_path()
@@ -151,7 +152,7 @@ async def create_and_send_backup(bot: Bot) -> None:
             f"Удалено старых: <b>{len(deleted)}</b>"
         )
 
-        for admin_id in settings.admin_ids:
+        for admin_id in recipients:
             try:
                 tg_file = BufferedInputFile(file_bytes, filename=target_archive.name)
                 await bot.send_document(admin_id, tg_file, caption=caption, parse_mode="HTML")
