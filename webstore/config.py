@@ -218,6 +218,9 @@ class WebStoreSettings:
     support_agent_ids: list[int] = field(
         default_factory=lambda: _env_admin_ids("SUPPORT_AGENT_IDS", os.getenv("ADMIN_IDS", ""))
     )
+    support_only_notification_ids: list[int] = field(
+        default_factory=lambda: _env_admin_ids("SUPPORT_ONLY_NOTIFICATION_IDS")
+    )
     telegram_bot_name: str = field(
         default_factory=lambda: os.getenv("TELEGRAM_BOT_NAME", "")
     )
@@ -237,14 +240,38 @@ class WebStoreSettings:
         return bool(self.yookassa_shop_id and self.yookassa_secret_key)
 
     @property
+    def _resolved_support_only_ids(self) -> set[int]:
+        ids = set(self.support_only_notification_ids)
+        try:
+            from bot.config import settings as bot_settings
+            ids.update(bot_settings.support_only_notification_ids)
+        except Exception:
+            pass
+        return ids
+
+    @property
     def notification_recipient_ids(self) -> list[int]:
-        ids = set(self.admin_ids) | set(self.owner_ids) | set(self.support_agent_ids)
+        excluded = self._resolved_support_only_ids
+        ids = set(self.admin_ids) | set(self.owner_ids)
         try:
             from bot.config import settings as bot_settings
             ids.update(bot_settings.notification_recipient_ids)
         except Exception:
             pass
-        return sorted(ids)
+        return sorted(ids - excluded)
+
+    @property
+    def support_recipient_ids(self) -> list[int]:
+        ids = set(self.support_agent_ids) | self._resolved_support_only_ids
+        if not self.support_agent_ids:
+            try:
+                from bot.config import settings as bot_settings
+                ids.update(bot_settings.support_agent_ids)
+            except Exception:
+                pass
+        if ids:
+            return sorted(ids)
+        return self.notification_recipient_ids
 
     @property
     def tech_alert_recipient_ids(self) -> list[int]:

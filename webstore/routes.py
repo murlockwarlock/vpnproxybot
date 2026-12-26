@@ -8859,7 +8859,7 @@ async def _get_all_webstore_admin_ids() -> set[int]:
 
 
 async def _get_all_target_agent_ids() -> set[int]:
-    agent_ids = set(settings.notification_recipient_ids)
+    agent_ids = set(settings.support_recipient_ids)
     agent_ids.update(await _get_all_webstore_admin_ids())
     return agent_ids
 

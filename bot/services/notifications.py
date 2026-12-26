@@ -26,9 +26,7 @@ async def _send_admin_text(
     recipient_ids: list[int] | set[int] | None = None,
 ) -> bool:
     if recipient_ids is None:
-        admin_ids = set(settings.admin_ids)
-        admin_ids.update(settings.owner_ids)
-        admin_ids.update(settings.support_agent_ids)
+        admin_ids = set(settings.notification_recipient_ids)
     else:
         admin_ids = {int(item) for item in recipient_ids if item}
     if not admin_ids:

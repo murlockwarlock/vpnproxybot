@@ -219,10 +219,14 @@ async def test_notification_outbox_retries_and_persists(monkeypatch, session_fac
 
 
 def test_all_staff_recipients_are_deduplicated(monkeypatch):
-    monkeypatch.setattr(notification_outbox.settings, "admin_ids", [1, 2])
+    from bot.config import settings as bot_settings
+
+    monkeypatch.setattr(notification_outbox.settings, "admin_ids", [1, 2, 5])
     monkeypatch.setattr(notification_outbox.settings, "owner_ids", [2, 3])
-    monkeypatch.setattr(notification_outbox.settings, "support_agent_ids", [3, 4])
-    assert notification_outbox.all_staff_recipient_ids() == {1, 2, 3, 4}
+    monkeypatch.setattr(notification_outbox.settings, "support_agent_ids", [3, 4, 5])
+    monkeypatch.setattr(notification_outbox.settings, "support_only_notification_ids", [5])
+    monkeypatch.setattr(bot_settings, "support_only_notification_ids", [])
+    assert notification_outbox.all_staff_recipient_ids() == {1, 2, 3}
 
 
 @pytest.mark.asyncio
