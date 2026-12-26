@@ -599,6 +599,111 @@ def test_shell_syntax_and_help_do_not_contact_production():
     assert '--preflight-only' in result.stdout and '--confirm-production' in result.stdout
 
 
+def test_deploy_shell_multiplexes_all_ssh_and_scp_calls_over_single_controlmaster(tmp_path):
+    root = tmp_path / 'checkout'
+    (root / 'scripts').mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / 'deploy_darimiru_prod.sh'
+    (root / source.name).write_text(source.read_text())
+    (root / 'scripts/deploy_guard.py').write_text(
+        "def ensure_clean_git(root):\n"
+        "    return '" + SHA + "'\n"
+        "def ensure_candidate_safety_contract(root, revision):\n"
+        "    return revision\n"
+    )
+    (root / 'scripts/darimiru_deploy_runner.py').write_text(
+        "import sys\n"
+        "if sys.argv[1:] == ['emit-preflight-config']:\n"
+        "    print('{}')\n"
+    )
+    log_path = tmp_path / 'calls.log'
+    binaries = tmp_path / 'bin'
+    binaries.mkdir()
+    (binaries / 'git').write_text(
+        '#!/bin/sh\n'
+        'case "$1" in\n'
+        '  rev-parse) echo ' + SHA + ' ;;\n'
+        '  ls-files) ;;\n'
+        '  archive)\n'
+        '    for arg in "$@"; do\n'
+        '      case "$arg" in --output=*) : > "${arg#--output=}" ;; esac\n'
+        '    done\n'
+        '    ;;\n'
+        '  *) exit 2 ;;\n'
+        'esac\n'
+    )
+    (binaries / 'sshpass').write_text(
+        '#!/bin/sh\n'
+        'echo "sshpass $*" >> "' + str(log_path) + '"\n'
+        'shift\n'
+        'exec "$@"\n'
+    )
+    (binaries / 'ssh').write_text(
+        '#!/bin/sh\n'
+        'echo "ssh $*" >> "' + str(log_path) + '"\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        '    "mktemp /tmp/darimiru-deploy.XXXXXX.tar.gz") echo "/tmp/darimiru-deploy.abc123.tar.gz"; exit 0 ;;\n'
+        '    "mktemp -d /tmp/darimiru-tools.XXXXXX") echo "/tmp/darimiru-tools.abc123"; exit 0 ;;\n'
+        '    *darimiru_deploy_runner.py*) cat >/dev/null; exit 0 ;;\n'
+        '  esac\n'
+        'done\n'
+        'exit 0\n'
+    )
+    (binaries / 'scp').write_text(
+        '#!/bin/sh\n'
+        'echo "scp $*" >> "' + str(log_path) + '"\n'
+        'exit 0\n'
+    )
+    for file in binaries.iterdir():
+        file.chmod(0o700)
+    env = {
+        **os.environ,
+        'PATH': str(binaries) + os.pathsep + os.environ['PATH'],
+        'DARIMIRU_PROD_HOST': '127.0.0.1',
+        'DARIMIRU_PROD_USER': 'root',
+        'DARIMIRU_PROD_PASSWORD': 'test-password-placeholder',
+        'DARIMIRU_PROD_SSH_KEY': '',
+    }
+    result = subprocess.run(
+        ['bash', str(root / source.name), '--revision', SHA, '--expected-sha', SHA, '--preflight-only'],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = log_path.read_text().splitlines()
+    sshpass_lines = [line for line in lines if line.startswith('sshpass ')]
+    assert len(sshpass_lines) == 1, f'Expected single sshpass master auth, got: {sshpass_lines}'
+    assert 'ControlMaster=yes' in sshpass_lines[0]
+    assert 'ControlPersist=120' in sshpass_lines[0]
+
+    # Extract ControlPath and verify every ssh/scp call shares it and cleans up.
+    ctrl_paths = set()
+    for line in lines:
+        for token in line.split():
+            if token.startswith('ControlPath='):
+                ctrl_paths.add(token.split('=', 1)[1])
+    assert len(ctrl_paths) == 1
+    ctrl_path = next(iter(ctrl_paths))
+    assert ctrl_path.startswith('/tmp/darimiru-ssh.')
+    assert len(ctrl_path) < 64
+    assert not Path(ctrl_path).parent.exists(), 'Temporary ControlPath directory was not cleaned up'
+
+    multiplexed_calls = [
+        line for line in lines
+        if (line.startswith('ssh ') or line.startswith('scp '))
+        and 'ControlMaster=no' in line
+        and f'ControlPath={ctrl_path}' in line
+    ]
+    # mktemp archive, mktemp tools, scp archive, scp tools, tar, runner, cleanup rm
+    assert len(multiplexed_calls) == 7, f'Unexpected multiplexed calls: {multiplexed_calls}'
+    exit_calls = [
+        line for line in lines
+        if line.startswith('ssh ') and '-O exit' in line and f'ControlPath={ctrl_path}' in line
+    ]
+    assert len(exit_calls) == 1
+
+
 def test_partial_code_cleanup_failure_restores_old_code_before_restart(deployment, monkeypatch):
     deploy, host = deployment
     original = safety.clear_code
