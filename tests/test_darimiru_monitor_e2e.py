@@ -206,7 +206,7 @@ def _start_tls_webstore(cert_path: Path, key_path: Path, *, status: int = 200, b
 
 
 def test_sqlite_checks_readonly_and_exact_production_schemas(tmp_path):
-    from bot.models import AdaptWebEventOutbox, Payment, PaymentMethod, PaymentStatus, User
+    from bot.models import AdaptWebEventOutbox, BalanceTopUp, Payment, PaymentMethod, PaymentStatus, User
     from scripts import darimiru_monitor as mon
     from sqlalchemy.orm import Session
     from webstore.models import WebOrder
@@ -234,14 +234,30 @@ def test_sqlite_checks_readonly_and_exact_production_schemas(tmp_path):
         s.flush()
         s.add_all(
             [
-                # Legacy Oct 2026 verified pending -> must NOT alert.
-                Payment(user_id=user.id, amount=100, method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_verified_at=datetime(2026, 10, 20), created_at=datetime(2026, 10, 20)),
+                # Legacy Oct 2026 paid pending -> must NOT alert (outside 24h window).
+                Payment(user_id=user.id, amount=10000, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_paid=True, provider_status="succeeded", provider_verified_at=datetime(2026, 10, 20), created_at=datetime(2026, 10, 20)),
                 # Unverified recent pending -> must NOT alert.
-                Payment(user_id=user.id, amount=100, method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_verified_at=None, created_at=now_naive - timedelta(minutes=20)),
-                # Fresh verified pending (1m ago) -> must NOT alert.
-                Payment(user_id=user.id, amount=100, method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_verified_at=now_naive - timedelta(minutes=1), created_at=now_naive - timedelta(minutes=1)),
+                Payment(user_id=user.id, amount=10000, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_verified_at=None, created_at=now_naive - timedelta(minutes=20)),
+                # Regression for payment#380: abandoned unpaid YooKassa checkout polled by bot -> must NOT alert!
+                Payment(user_id=user.id, amount=40500, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_paid=False, provider_status="pending", provider_verified_at=now_naive - timedelta(minutes=10), created_at=now_naive - timedelta(minutes=15)),
+                # Canceled unpaid YooKassa checkout -> must NOT alert!
+                Payment(user_id=user.id, amount=40500, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.FAILED, provider_paid=False, provider_status="canceled", provisioning_failure_code="payment_canceled_at_provider", provider_verified_at=now_naive - timedelta(minutes=1), created_at=now_naive - timedelta(minutes=65)),
+                # Freshly paid invoice created 20m ago, verified paid 1m ago -> grace period applies, must NOT alert.
+                Payment(user_id=user.id, amount=40500, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_paid=True, provider_status="succeeded", provider_verified_at=now_naive - timedelta(minutes=1), created_at=now_naive - timedelta(minutes=20)),
                 # Completed -> must NOT alert.
-                Payment(user_id=user.id, amount=100, method=PaymentMethod.YOOKASSA, status=PaymentStatus.COMPLETED, provider_verified_at=now_naive - timedelta(minutes=20), created_at=now_naive - timedelta(minutes=20)),
+                Payment(user_id=user.id, amount=10000, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.COMPLETED, provider_paid=True, provider_status="succeeded", provider_verified_at=now_naive - timedelta(minutes=20), created_at=now_naive - timedelta(minutes=20)),
+                # Refunded -> must NOT alert.
+                Payment(user_id=user.id, amount=10000, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.REFUNDED, provider_paid=True, provider_status="succeeded", provider_verified_at=now_naive - timedelta(minutes=20), created_at=now_naive - timedelta(minutes=20)),
+            ]
+        )
+        s.add_all(
+            [
+                # Unpaid abandoned/canceled topups -> must NOT alert.
+                BalanceTopUp(user_id=user.id, telegram_id=123456, amount_rub=500.0, provider="yookassa", status="pending", provider_paid=False, provider_status="pending", provider_verified_at=now_naive - timedelta(minutes=10), created_at=now_naive - timedelta(minutes=15)),
+                BalanceTopUp(user_id=user.id, telegram_id=123456, amount_rub=500.0, provider="yookassa", status="failed", provider_paid=False, provider_status="canceled", provider_verified_at=now_naive - timedelta(minutes=2), created_at=now_naive - timedelta(minutes=62)),
+                # Completed & refunded topups -> must NOT alert.
+                BalanceTopUp(user_id=user.id, telegram_id=123456, amount_rub=500.0, provider="yookassa", status="completed", provider_paid=True, provider_status="succeeded", provider_verified_at=now_naive - timedelta(minutes=20), created_at=now_naive - timedelta(minutes=20)),
+                BalanceTopUp(user_id=user.id, telegram_id=123456, amount_rub=500.0, provider="yookassa", status="refunded", provider_paid=True, provider_status="succeeded", provider_verified_at=now_naive - timedelta(minutes=20), created_at=now_naive - timedelta(minutes=20)),
             ]
         )
         s.add_all(
@@ -264,18 +280,23 @@ def test_sqlite_checks_readonly_and_exact_production_schemas(tmp_path):
         os.chmod(web_db, 0o644)
         os.chmod(bot_db, 0o644)
 
-    # Insert one failing row into each table -> all three must fire with anonymized IDs.
+    # Insert genuinely paid unfulfilled rows -> all three must fire with clear Russian details and no PII.
     with Session(e_web) as s:
         s.add_all(
             [
-                WebOrder(order_id="o_stuck", profile_token="ps", tariff_key="b", tariff_label="B", days=30, amount_rub=100, original_amount_rub=100, contact="secret@example.com", status="paid", paid_at=now_naive - timedelta(minutes=10)),
-                WebOrder(order_id="o_fail", profile_token="pf", tariff_key="b", tariff_label="B", days=30, amount_rub=100, original_amount_rub=100, contact="secret2@example.com", status="failed", paid_at=now_naive - timedelta(hours=2)),
+                WebOrder(order_id="o_stuck", profile_token="ps", tariff_key="b", tariff_label="B", days=30, amount_rub=125, original_amount_rub=125, bonus_applied_rub=0, contact="secret@example.com", status="paid", paid_at=now_naive - timedelta(minutes=10)),
+                WebOrder(order_id="o_fail", profile_token="pf", tariff_key="b", tariff_label="B", days=30, amount_rub=27, original_amount_rub=45, bonus_applied_rub=18, failure_code="adapt_trial_requires_upgrade", contact="secret2@example.com", status="failed", paid_at=now_naive - timedelta(hours=2)),
             ]
         )
         s.commit()
     with Session(e_bot) as s:
         uid = s.query(User).first().id
-        s.add(Payment(user_id=uid, amount=100, method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_verified_at=now_naive - timedelta(minutes=10), created_at=now_naive - timedelta(minutes=10)))
+        # 1) Provider-paid PENDING > 5m (405 RUB)
+        s.add(Payment(user_id=uid, amount=40500, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_paid=True, provider_status="succeeded", provider_verified_at=now_naive - timedelta(minutes=10), created_at=now_naive - timedelta(minutes=10)))
+        # 2) Provider-paid FAILED after supplier error (359.10 RUB, immediate alert even at 1m)
+        s.add(Payment(user_id=uid, amount=35910, currency="RUB", method=PaymentMethod.YOOKASSA, status=PaymentStatus.FAILED, provider_paid=True, provider_status="succeeded", provisioning_failure_code="adapt_api_402", provider_verified_at=now_naive - timedelta(minutes=1), created_at=now_naive - timedelta(minutes=2)))
+        # 3) Provider-paid failed BalanceTopUp (500 RUB)
+        s.add(BalanceTopUp(user_id=uid, telegram_id=123456, amount_rub=500.0, provider="yookassa", status="failed", provider_paid=True, provider_status="succeeded", provider_failure_code="credit_failed", provider_verified_at=now_naive - timedelta(minutes=1), created_at=now_naive - timedelta(minutes=2)))
         s.add(AdaptWebEventOutbox(event_type="subs.created", subscription_uuid="u4", external_user_id="web_4", payload_json="{}", status="failed", attempts=1, next_attempt_at=now_naive, created_at=now_naive - timedelta(minutes=5)))
         s.add(AdaptWebEventOutbox(event_type="subs.created", subscription_uuid="u5", external_user_id="web_5", payload_json="{}", status="pending", attempts=5, next_attempt_at=now_naive, created_at=now_naive - timedelta(minutes=5)))
         s.commit()
@@ -285,13 +306,21 @@ def test_sqlite_checks_readonly_and_exact_production_schemas(tmp_path):
 
     r_web = mon.check_web_stuck_orders(web_db, now=now)
     assert r_web.ok is False
-    assert "web#5" in r_web.summary and "web#6" in r_web.summary
+    assert "Деньги получены на сайте, ключ НЕ выдан" in r_web.summary
+    assert "Деньги получены на сайте, ошибка выдачи ключа" in r_web.summary
+    assert "web#5 (125 ₽)" in r_web.summary
+    assert "web#6 (27 ₽ + 18 ₽ бонус, причина=adapt_trial_requires_upgrade)" in r_web.summary
     assert "secret@example.com" not in r_web.summary
     assert "o_stuck" not in r_web.summary
 
     r_bot = mon.check_bot_stuck_payments(bot_db, now=now)
     assert r_bot.ok is False
-    assert r_bot.details == {"count": 1, "ids": [5]}
+    assert r_bot.details == {"count": 3, "ids": [8, 9], "payment_ids": [8, 9], "topup_ids": [5]}
+    assert "Деньги получены в боте, ключ НЕ выдан (2)" in r_bot.summary
+    assert "payment#8 (405 ₽, статус=PENDING)" in r_bot.summary
+    assert "payment#9 (359.10 ₽, статус=FAILED, причина=adapt_api_402)" in r_bot.summary
+    assert "Деньги получены в боте, баланс НЕ зачислен (1)" in r_bot.summary
+    assert "topup#5 (500 ₽, статус=failed, причина=credit_failed)" in r_bot.summary
 
     r_out = mon.check_adapt_web_outbox(bot_db, now=now)
     assert r_out.ok is False
@@ -567,14 +596,49 @@ def test_cli_subprocess_isolated_from_repo(tmp_path):
         assert data_ok["uses_tech_alert_ids"] is True
         assert not state_file.exists()
 
-        # Inject a stuck verified bot payment -> live run fires to TECH_ALERT_IDS=111 only.
+        # Inject abandoned unpaid payment (like payment#380) -> MUST STAY OK and send 0 alerts!
         now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
         e_bot = create_engine(f"sqlite:///{bot_db}")
         with Session(e_bot) as s:
             u = User(telegram_id=999, full_name="Buyer")
             s.add(u)
             s.flush()
-            s.add(Payment(user_id=u.id, amount=200, method=PaymentMethod.YOOKASSA, status=PaymentStatus.PENDING, provider_verified_at=now_naive - timedelta(minutes=10), created_at=now_naive - timedelta(minutes=10)))
+            s.add(
+                Payment(
+                    user_id=u.id,
+                    amount=40500,
+                    currency="RUB",
+                    method=PaymentMethod.YOOKASSA,
+                    status=PaymentStatus.PENDING,
+                    provider_paid=False,
+                    provider_status="pending",
+                    provider_verified_at=now_naive - timedelta(minutes=10),
+                    created_at=now_naive - timedelta(minutes=12),
+                )
+            )
+            s.commit()
+        proc_unpaid = subprocess.run(common_args + ["--fail-on-firing"], cwd=str(isolated_dir), env=env, capture_output=True, text=True, check=False)
+        assert proc_unpaid.returncode == 0, proc_unpaid.stderr
+        assert json.loads(proc_unpaid.stdout)["ok"] is True
+        assert records == []
+
+        # Inject a genuinely paid unfulfilled bot payment -> live run fires to TECH_ALERT_IDS=111 only.
+        with Session(e_bot) as s:
+            uid = s.query(User).first().id
+            s.add(
+                Payment(
+                    user_id=uid,
+                    amount=40500,
+                    currency="RUB",
+                    method=PaymentMethod.YOOKASSA,
+                    status=PaymentStatus.PENDING,
+                    provider_paid=True,
+                    provider_status="succeeded",
+                    provisioning_failure_code="adapt_api_402",
+                    provider_verified_at=now_naive - timedelta(minutes=10),
+                    created_at=now_naive - timedelta(minutes=10),
+                )
+            )
             s.commit()
         e_bot.dispose()
 
@@ -584,7 +648,11 @@ def test_cli_subprocess_isolated_from_repo(tmp_path):
         assert data_fail["ok"] is False
         assert state_file.is_file()
         assert [int(m["chat_id"]) for m in records] == [111]
-        assert "payment#1" in records[0]["text"]
+        assert "payment#2" in records[0]["text"]
+        assert "Деньги получены в боте, ключ НЕ выдан" in records[0]["text"]
+        assert "405 ₽" in records[0]["text"]
+        assert "adapt_api_402" in records[0]["text"]
+        assert "payment#1" not in records[0]["text"]
     finally:
         tg_srv.shutdown()
 

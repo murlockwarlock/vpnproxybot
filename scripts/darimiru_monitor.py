@@ -50,8 +50,8 @@ _MSK_TZ = timezone(timedelta(hours=3))
 
 _CHECK_LABELS_RU = {
     "services": "сервисы",
-    "web_stuck_orders": "зависшие заказы Webstore",
-    "bot_stuck_payments": "зависшие платежи бота",
+    "web_stuck_orders": "оплаченные невыданные заказы сайта",
+    "bot_stuck_payments": "оплаченные невыданные платежи бота",
     "adapt_web_outbox": "очередь вебхуков Adapt",
     "adapt_sub_errors": "обновление подписок Adapt",
     "gost_timeouts": "туннель gost",
@@ -267,75 +267,178 @@ def check_services(
     return CheckResult("services", True, "all services active", {"states": states})
 
 
+def _format_kopecks_rub(kopecks: int) -> str:
+    if kopecks % 100 == 0:
+        return f"{kopecks // 100} ₽"
+    return f"{kopecks / 100:.2f} ₽"
+
+
+def _format_payment_amount(amount: Any, currency: Any, purchase_kopecks: Any, provider_amount_kopecks: Any) -> str:
+    cur = str(currency or "RUB").strip().upper()
+    if cur == "XTR":
+        return f"{int(amount or 0)} ⭐"
+    raw_kopecks = provider_amount_kopecks if provider_amount_kopecks is not None else purchase_kopecks
+    if raw_kopecks is None:
+        raw_kopecks = amount or 0
+    return _format_kopecks_rub(int(raw_kopecks))
+
+
+def _format_topup_amount(amount_rub: Any, amount_kopecks: Any, provider_amount_kopecks: Any) -> str:
+    if provider_amount_kopecks is not None:
+        return _format_kopecks_rub(int(provider_amount_kopecks))
+    if amount_kopecks is not None:
+        return _format_kopecks_rub(int(amount_kopecks))
+    return _format_kopecks_rub(round(float(amount_rub or 0.0) * 100))
+
+
+def _format_web_order_item(row: tuple[Any, ...]) -> str:
+    oid, amount_rub, original_rub, bonus_rub, failure_code = row
+    amt = int(amount_rub or 0)
+    orig = int(original_rub or amt)
+    bonus = int(bonus_rub or 0)
+    if amt > 0 and bonus > 0:
+        money = f"{amt} ₽ + {bonus} ₽ бонус"
+    elif amt == 0 and bonus > 0:
+        money = f"{orig} ₽ (бонус)"
+    else:
+        money = f"{amt} ₽"
+    details = [money]
+    if failure_code:
+        details.append(f"причина={redact_text(failure_code)}")
+    return f"web#{int(oid)} ({', '.join(details)})"
+
+
+def _format_bot_payment_item(row: tuple[Any, ...]) -> str:
+    pid, status, amount, currency, purchase_kopecks, provider_amount_kopecks, failure_code = row
+    money = _format_payment_amount(amount, currency, purchase_kopecks, provider_amount_kopecks)
+    details = [money, f"статус={str(status or 'UNKNOWN').upper()}"]
+    if failure_code:
+        details.append(f"причина={redact_text(failure_code)}")
+    return f"payment#{int(pid)} ({', '.join(details)})"
+
+
+def _format_bot_topup_item(row: tuple[Any, ...]) -> str:
+    tid, status, amount_rub, amount_kopecks, provider_amount_kopecks, failure_code = row
+    money = _format_topup_amount(amount_rub, amount_kopecks, provider_amount_kopecks)
+    details = [money, f"статус={str(status or 'unknown').lower()}"]
+    if failure_code:
+        details.append(f"причина={redact_text(failure_code)}")
+    return f"topup#{int(tid)} ({', '.join(details)})"
+
+
 def check_web_stuck_orders(web_db: Path, *, now: datetime) -> CheckResult:
     cutoff_paid = _utc_iso(now - timedelta(minutes=5))
     cutoff_failed = _utc_iso(now - timedelta(hours=24))
     try:
         with _open_readonly_sqlite(web_db) as conn:
-            paid_rows = [
-                int(r[0])
-                for r in conn.execute(
-                    "SELECT id FROM web_orders "
-                    "WHERE status = 'paid' AND paid_at IS NOT NULL "
-                    "AND julianday(paid_at) <= julianday(?) "
-                    "ORDER BY id ASC",
-                    (cutoff_paid,),
-                ).fetchall()
-            ]
-            failed_rows = [
-                int(r[0])
-                for r in conn.execute(
-                    "SELECT id FROM web_orders "
-                    "WHERE status = 'failed' AND paid_at IS NOT NULL "
-                    "AND julianday(paid_at) >= julianday(?) "
-                    "ORDER BY id ASC",
-                    (cutoff_failed,),
-                ).fetchall()
-            ]
+            paid_rows = conn.execute(
+                "SELECT id, amount_rub, original_amount_rub, bonus_applied_rub, failure_code "
+                "FROM web_orders "
+                "WHERE status = 'paid' AND paid_at IS NOT NULL "
+                "AND julianday(paid_at) <= julianday(?) "
+                "ORDER BY id ASC",
+                (cutoff_paid,),
+            ).fetchall()
+            failed_rows = conn.execute(
+                "SELECT id, amount_rub, original_amount_rub, bonus_applied_rub, failure_code "
+                "FROM web_orders "
+                "WHERE status = 'failed' AND paid_at IS NOT NULL "
+                "AND julianday(paid_at) >= julianday(?) "
+                "ORDER BY id ASC",
+                (cutoff_failed,),
+            ).fetchall()
     except Exception as exc:
         return CheckResult("web_stuck_orders", False, f"DB read error: {redact_text(exc)}", {})
 
+    paid_ids = [int(r[0]) for r in paid_rows]
+    failed_ids = [int(r[0]) for r in failed_rows]
     parts: list[str] = []
     if paid_rows:
-        sample = ", ".join(f"web#{i}" for i in paid_rows[:10])
-        parts.append(f"paid>5m={len(paid_rows)} ({sample})")
+        sample = ", ".join(_format_web_order_item(r) for r in paid_rows[:10])
+        parts.append(f"Деньги получены на сайте, ключ НЕ выдан (>5 мин, {len(paid_rows)}): {sample}")
     if failed_rows:
-        sample = ", ".join(f"web#{i}" for i in failed_rows[:10])
-        parts.append(f"failed<24h={len(failed_rows)} ({sample})")
+        sample = ", ".join(_format_web_order_item(r) for r in failed_rows[:10])
+        parts.append(f"Деньги получены на сайте, ошибка выдачи ключа ({len(failed_rows)}): {sample}")
     ok = not paid_rows and not failed_rows
-    summary = "0 stuck web orders" if ok else "; ".join(parts)
+    summary = "0 оплаченных невыданных заказов сайта" if ok else "\n".join(parts)
     return CheckResult(
         "web_stuck_orders",
         ok,
         summary,
-        {"paid_stuck_ids": paid_rows[:20], "paid_stuck_count": len(paid_rows), "failed_recent_ids": failed_rows[:20], "failed_recent_count": len(failed_rows)},
+        {
+            "paid_stuck_ids": paid_ids[:20],
+            "paid_stuck_count": len(paid_ids),
+            "failed_recent_ids": failed_ids[:20],
+            "failed_recent_count": len(failed_ids),
+        },
     )
 
 
 def check_bot_stuck_payments(bot_db: Path, *, now: datetime) -> CheckResult:
     window_start = _utc_iso(now - timedelta(hours=24))
-    window_end = _utc_iso(now - timedelta(minutes=5))
+    grace_cutoff = _utc_iso(now - timedelta(minutes=5))
     try:
         with _open_readonly_sqlite(bot_db) as conn:
-            rows = [
-                int(r[0])
-                for r in conn.execute(
-                    "SELECT id FROM payments "
-                    "WHERE UPPER(status) = 'PENDING' "
-                    "AND provider_verified_at IS NOT NULL "
-                    "AND julianday(created_at) >= julianday(?) "
-                    "AND julianday(created_at) <= julianday(?) "
+            payment_rows = conn.execute(
+                "SELECT id, status, amount, currency, purchase_kopecks, "
+                "provider_amount_kopecks, provisioning_failure_code "
+                "FROM payments "
+                "WHERE (COALESCE(provider_paid, 0) = 1 OR LOWER(COALESCE(provider_status, '')) = 'succeeded') "
+                "AND UPPER(COALESCE(status, '')) NOT IN ('COMPLETED', 'REFUNDED') "
+                "AND julianday(COALESCE(provider_verified_at, created_at)) >= julianday(?) "
+                "AND ("
+                "  UPPER(COALESCE(status, '')) = 'FAILED' "
+                "  OR julianday(COALESCE(provider_verified_at, created_at)) <= julianday(?)"
+                ") "
+                "ORDER BY id ASC",
+                (window_start, grace_cutoff),
+            ).fetchall()
+
+            topup_rows: list[tuple[Any, ...]] = []
+            has_topups = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='balance_topups'"
+            ).fetchone()
+            if has_topups:
+                topup_rows = conn.execute(
+                    "SELECT id, status, amount_rub, amount_kopecks, "
+                    "provider_amount_kopecks, provider_failure_code "
+                    "FROM balance_topups "
+                    "WHERE (COALESCE(provider_paid, 0) = 1 OR LOWER(COALESCE(provider_status, '')) = 'succeeded') "
+                    "AND UPPER(COALESCE(status, '')) NOT IN ('COMPLETED', 'REFUNDED') "
+                    "AND julianday(COALESCE(provider_verified_at, created_at)) >= julianday(?) "
+                    "AND ("
+                    "  UPPER(COALESCE(status, '')) = 'FAILED' "
+                    "  OR julianday(COALESCE(provider_verified_at, created_at)) <= julianday(?)"
+                    ") "
                     "ORDER BY id ASC",
-                    (window_start, window_end),
+                    (window_start, grace_cutoff),
                 ).fetchall()
-            ]
     except Exception as exc:
         return CheckResult("bot_stuck_payments", False, f"DB read error: {redact_text(exc)}", {})
 
-    ok = len(rows) == 0
-    sample = ", ".join(f"payment#{i}" for i in rows[:10])
-    summary = "0 stuck verified bot payments" if ok else f"pending_verified={len(rows)} ({sample})"
-    return CheckResult("bot_stuck_payments", ok, summary, {"count": len(rows), "ids": rows[:20]})
+    payment_ids = [int(r[0]) for r in payment_rows]
+    topup_ids = [int(r[0]) for r in topup_rows]
+    parts: list[str] = []
+    if payment_rows:
+        sample = ", ".join(_format_bot_payment_item(r) for r in payment_rows[:10])
+        parts.append(f"Деньги получены в боте, ключ НЕ выдан ({len(payment_rows)}): {sample}")
+    if topup_rows:
+        sample = ", ".join(_format_bot_topup_item(r) for r in topup_rows[:10])
+        parts.append(f"Деньги получены в боте, баланс НЕ зачислен ({len(topup_rows)}): {sample}")
+
+    ok = not payment_rows and not topup_rows
+    summary = "0 оплаченных невыданных платежей бота" if ok else "\n".join(parts)
+    return CheckResult(
+        "bot_stuck_payments",
+        ok,
+        summary,
+        {
+            "count": len(payment_ids) + len(topup_ids),
+            "ids": payment_ids[:20],
+            "payment_ids": payment_ids[:20],
+            "topup_ids": topup_ids[:20],
+        },
+    )
 
 
 def check_adapt_web_outbox(bot_db: Path, *, now: datetime) -> CheckResult:
