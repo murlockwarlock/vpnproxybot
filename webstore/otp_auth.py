@@ -47,10 +47,10 @@ def _code_digest(key, challenge_hash, purpose, email, code):
 
 
 async def _resolve_reset_profile(session, email):
-    confirmed = await session.get(WebEmail, email)
+    confirmed = await session.scalar(select(WebEmail).where(func.lower(WebEmail.email) == email))
     if confirmed:
         return confirmed.profile_token
-    account = await session.scalar(select(WebAccount).where(WebAccount.contact == email))
+    account = await session.scalar(select(WebAccount).where(func.lower(WebAccount.contact) == email))
     if account and not await session.scalar(select(WebEmail.email).where(WebEmail.profile_token == account.profile_token)):
         return account.profile_token
     return None
@@ -93,6 +93,26 @@ async def _deliver(email, code):
     try:
         await send_email(email, 'Darimiru: код подтверждения',
                          f'Ваш код: {code}\n\nКод действует 10 минут. Если вы не запрашивали его, проигнорируйте письмо.')
+        return True
+    except Exception:
+        logger.error('OTP email delivery failed')
+        return False
+
+
+async def _deliver_reset_not_found(email):
+    try:
+        await send_email(
+            email,
+            'Darimiru: восстановление пароля',
+            (
+                f'Кто-то запросил восстановление пароля для адреса {email} на сайте Darimiru.\n\n'
+                'Аккаунт с этим email не найден. Возможно, вы регистрировались с другой почтой '
+                'или входили через Telegram.\n'
+                'Попробуйте восстановить пароль с другой почтой или напишите в поддержку: '
+                'https://darimiru.ru/support?flow=recovery\n\n'
+                'Если вы не запрашивали восстановление, просто проигнорируйте это письмо.'
+            ),
+        )
         return True
     except Exception:
         logger.error('OTP email delivery failed')
@@ -175,7 +195,8 @@ async def start(request):
         if support_request:
             support_request.otp_started_at = now
         await session.commit()
-    if not await _deliver(email, code):
+    delivered = await (_deliver_reset_not_found(email) if (purpose == 'reset' and not profile) else _deliver(email, code))
+    if not delivered:
         async with r.async_session() as session:
             await session.execute(delete(WebOtpChallenge).where(WebOtpChallenge.token_hash == challenge_hash))
             await session.commit()
@@ -239,13 +260,18 @@ async def resend(request):
             await session.rollback()
             return web.json_response({'error': 'Подождите перед повторной отправкой', 'retry_after': delay}, status=429)
         email = item.email
+        send_not_found = False
+        if item.purpose == 'reset':
+            current_profile = await _resolve_reset_profile(session, email)
+            send_not_found = not item.profile_token or current_profile != item.profile_token
         while hmac.compare_digest(item.code_digest, _code_digest(key, challenge_hash, item.purpose, email, code)):
             code = f'{secrets.randbelow(1000000):06d}'
         item.code_digest = _code_digest(key, challenge_hash, item.purpose, email, code)
         item.expires_at = now + _TTL
         item.attempts = 0
         await session.commit()
-    if not await _deliver(email, code):
+    delivered = await (_deliver_reset_not_found(email) if send_not_found else _deliver(email, code))
+    if not delivered:
         async with r.async_session() as session:
             await session.execute(delete(WebOtpChallenge).where(WebOtpChallenge.token_hash == challenge_hash))
             await session.commit()

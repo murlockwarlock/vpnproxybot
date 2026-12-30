@@ -31,7 +31,7 @@
 <main>
   <div id="codeStep">
     <h1>Проверьте почту</h1>
-    <p>Мы отправили шестизначный код на <strong id="email"></strong>. Проверьте Входящие и Спам.</p>
+    <p id="codeIntro">Мы отправили шестизначный код на <strong id="email"></strong>. Проверьте Входящие и Спам.</p>
     <form id="codeForm">
       <label for="code">Код из письма</label>
       <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
@@ -61,6 +61,7 @@
   const error = document.getElementById("error");
   const notice = document.getElementById("notice");
   const codeStep = document.getElementById("codeStep");
+  const codeIntro = document.getElementById("codeIntro");
   const passwordStep = document.getElementById("passwordStep");
   const resend = document.getElementById("resendButton");
   const timer = document.getElementById("timer");
@@ -91,6 +92,25 @@
     document.getElementById('password').focus();
   }
   function showError(message) { error.textContent = message; notice.textContent = ''; }
+  function setCodeIntro(purpose, emailValue) {
+    codeIntro.textContent = '';
+    const strong = document.createElement('strong');
+    strong.id = 'email';
+    strong.textContent = emailValue || '';
+    if (purpose === 'reset') {
+      codeIntro.append(
+        document.createTextNode('Если аккаунт с адресом '),
+        strong,
+        document.createTextNode(' зарегистрирован, мы отправили на него шестизначный код. Проверьте «Входящие» и «Спам» — если на эту почту аккаунта нет, в письме будет подсказка.')
+      );
+    } else {
+      codeIntro.append(
+        document.createTextNode('Мы отправили шестизначный код на '),
+        strong,
+        document.createTextNode('. Проверьте Входящие и Спам.')
+      );
+    }
+  }
   change.addEventListener('click', () => sessionStorage.removeItem(storageKey));
   document.getElementById('code').addEventListener('input', event => {
     event.target.value = event.target.value.replace(/[^0-9]/g, '').slice(0, 6);
@@ -141,7 +161,7 @@
         return;
       }
       document.getElementById('code').value = '';
-      notice.textContent = 'Новый код отправлен. Проверьте почту.';
+      notice.textContent = state.purpose === 'reset' ? 'Письмо отправлено повторно. Проверьте почту.' : 'Новый код отправлен. Проверьте почту.';
       updateTimer(data.retry_after || 60);
     } catch { showError('Ошибка соединения. Попробуйте ещё раз.'); resend.disabled = false; }
   });
@@ -169,7 +189,7 @@
     }
     change.href = state.purpose === 'reset' ? '/profile#forgot' : state.purpose === 'support' ? '/support' : '/buy?auth=register';
     if (state.purpose === 'support') document.querySelector('#codeStep h1').textContent = 'Подтвердите новый email';
-    document.getElementById('email').textContent = state.email;
+    setCodeIntro(state.purpose, state.email);
     if (state.step === 'password' && ['reset', 'support'].includes(state.purpose)) { showPassword(); return; }
     try {
       const {response, data} = await api('status', {challenge: state.challenge});
@@ -186,7 +206,7 @@
       state.email = data.email;
       state.purpose = data.purpose;
       saveState();
-      document.getElementById('email').textContent = state.email;
+      setCodeIntro(state.purpose, state.email);
       if (data.locked) showError('Слишком много неверных попыток. Запросите новый код.');
       updateTimer(data.retry_after || 0);
       document.getElementById('code').focus();

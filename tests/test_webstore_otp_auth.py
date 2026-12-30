@@ -109,15 +109,38 @@ async def test_missing_account_and_smtp_failure_do_not_expose_account(patched_we
         session.add(WebAccount(contact='known@example.com', profile_token='known', password_hash=routes._hash_password('password-one')))
         await session.commit()
     known = await otp_auth.start(req({'purpose': 'reset', 'email': 'known@example.com'}))
+    known_subject, known_body = sender.await_args.args[1], sender.await_args.args[2]
+    known_code = mailed_code(sender)
+    assert 'код подтверждения' in known_subject.lower()
+    assert f'Ваш код: {known_code}' in known_body
+
     unknown = await otp_auth.start(req({'purpose': 'reset', 'email': 'unknown@example.com'}))
     assert known.status == unknown.status == 200
     assert payload(known).keys() == payload(unknown).keys() and sender.await_count == 2
-    code = mailed_code(sender)
-    assert (await otp_auth.verify(req({'challenge': payload(unknown)['challenge'], 'code': code}))).status == 400
+    unknown_subject, unknown_body = sender.await_args.args[1], sender.await_args.args[2]
+    assert 'восстановление пароля' in unknown_subject.lower()
+    assert 'Аккаунт с этим email не найден' in unknown_body
+    assert 'https://darimiru.ru/support?flow=recovery' in unknown_body
+    assert re.search(r'\b\d{6}\b', unknown_body) is None
+
+    # Resending for an unregistered email must also never mail a bogus 6-digit code.
+    async with patched_webstore() as session:
+        for event in (await session.scalars(select(WebOtpMail))).all():
+            event.created_at -= timedelta(seconds=61)
+        await session.commit()
+    resent_unknown = await otp_auth.resend(req({'challenge': payload(unknown)['challenge']}))
+    assert resent_unknown.status == 200 and sender.await_count == 3
+    resent_body = sender.await_args.args[2]
+    assert 'Аккаунт с этим email не найден' in resent_body
+    assert re.search(r'\b\d{6}\b', resent_body) is None
+
+    # Any code submitted against the unregistered challenge still fails closed with 400.
+    assert (await otp_auth.verify(req({'challenge': payload(unknown)['challenge'], 'code': known_code}))).status == 400
+
     sender.side_effect = OSError('private transport details')
     failed = await otp_auth.start(req({'purpose': 'reset', 'email': 'third@example.com'}))
     assert failed.status == 503 and 'не удалось' in payload(failed)['error'].lower()
-    assert 'private transport details' not in caplog.text and code not in caplog.text
+    assert 'private transport details' not in caplog.text and known_code not in caplog.text
     async with patched_webstore() as session:
         assert not await session.scalar(select(WebOtpChallenge).where(WebOtpChallenge.email == 'third@example.com'))
 
@@ -277,3 +300,26 @@ async def test_expired_code_and_legacy_email_reset(patched_webstore, monkeypatch
     assert (await otp_auth.reset(req({'password': 'new-password', 'password2': 'new-password'}, {otp_auth._GRANT_COOKIE: grant}))).status == 200
     async with patched_webstore() as session:
         assert (await session.get(WebEmail, 'old@example.com')).profile_token == 'old-profile'
+
+
+async def test_reset_handles_legacy_mixed_case_email_and_renders_clear_reset_copy(patched_webstore, monkeypatch):
+    sender = AsyncMock()
+    monkeypatch.setattr(otp_auth, 'send_email', sender)
+    async with patched_webstore() as session:
+        session.add(WebAccount(contact='LegacyUser@Example.COM', profile_token='mixed-case-profile', password_hash=routes._hash_password('old-password')))
+        await session.commit()
+
+    started = await otp_auth.start(req({'purpose': 'reset', 'email': '  legacyuser@example.com  '}))
+    assert started.status == 200 and sender.await_count == 1
+    code = mailed_code(sender)
+    verified = await otp_auth.verify(req({'challenge': payload(started)['challenge'], 'code': code}))
+    assert verified.status == 200 and payload(verified)['next'] == 'password'
+    grant = verified.cookies[otp_auth._GRANT_COOKIE].value
+    reset = await otp_auth.reset(req({'password': 'new-password', 'password2': 'new-password'}, {otp_auth._GRANT_COOKIE: grant}))
+    assert reset.status == 200
+
+    page_req = _Request(path='/password-reset', query={'flow': 'otp'})
+    page_resp = await routes.handle_email_page(page_req)
+    assert page_resp.status == 200
+    assert 'Если аккаунт с адресом ' in page_resp.text
+    assert 'если на эту почту аккаунта нет, в письме будет подсказка' in page_resp.text

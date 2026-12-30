@@ -249,7 +249,8 @@ async def test_auth_modal_modes_and_recovery_navigation(account_server, browser,
     from playwright.async_api import expect
 
     url, _ = account_server
-    monkeypatch.setattr(otp_auth, 'send_email', AsyncMock())
+    sender = AsyncMock()
+    monkeypatch.setattr(otp_auth, 'send_email', sender)
     context = await browser.new_context(permissions=['clipboard-read', 'clipboard-write'])
     page = await context.new_page()
     await page.goto(url + '/buy')
@@ -323,6 +324,11 @@ async def test_auth_modal_modes_and_recovery_navigation(account_server, browser,
     assert (await recovery.value).status == 200
     await page.wait_for_url('**/password-reset?flow=otp')
     await expect(page.locator('#codeForm')).to_be_visible()
+    await expect(page.locator('#codeIntro')).to_contain_text('Если аккаунт с адресом unknown@example.com зарегистрирован')
+    await expect(page.locator('#codeIntro')).to_contain_text('если на эту почту аккаунта нет, в письме будет подсказка')
+    assert sender.await_count == 1
+    assert 'Аккаунт с этим email не найден' in sender.await_args.args[2]
+    assert __import__('re').search(r'\b\d{6}\b', sender.await_args.args[2]) is None
     subscription = 'https://example.test/subscription/' + 'x' * 180
     referral = 'https://example.test/buy?ref=' + 'y' * 100
     await page.route('**/api/store/profile-orders?*', lambda route: route.fulfill(status=200, json={
